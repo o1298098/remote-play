@@ -4,9 +4,9 @@
 FROM mcr.microsoft.com/dotnet/aspnet:10.0 AS base
 USER root
 
-# 安装 ffmpeg - 支持多架构
+# 安装 ffmpeg（多架构）及 Npgsql GSSAPI 依赖
 ARG TARGETARCH
-RUN apt-get update && apt-get install -y wget xz-utils \
+RUN apt-get update && apt-get install -y --no-install-recommends wget xz-utils libgssapi-krb5-2 \
  && if [ "$TARGETARCH" = "amd64" ]; then \
       wget https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-amd64-static.tar.xz -O ffmpeg.tar.xz && \
       tar -xJf ffmpeg.tar.xz && \

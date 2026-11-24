@@ -2,6 +2,13 @@
 
 # 此阶段用于在快速模式(默认为调试配置)下从 VS 运行时
 FROM mcr.microsoft.com/dotnet/aspnet:10.0 AS base
+USER root
+
+# Npgsql 探测 GSSAPI 时需要；缺库会打 stderr 警告
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends libgssapi-krb5-2 \
+ && rm -rf /var/lib/apt/lists/*
+
 USER $APP_UID
 WORKDIR /app
 
