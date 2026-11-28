@@ -70,11 +70,6 @@ namespace RemotePlay.Contracts.Services
             CancellationToken ct = default);
 
         /// <summary>
-        /// 应用完整手柄快照（浏览器合发送主路径）
-        /// </summary>
-        Task ApplyControllerStateAsync(Guid sessionId, ControllerStateDto state, CancellationToken ct = default);
-
-        /// <summary>
         /// 设置体感数据：陀螺仪（rad/s）、加速度（g）、姿态四元数
         /// </summary>
         Task SetMotionAsync(Guid sessionId, float gyroX, float gyroY, float gyroZ, float accelX, float accelY, float accelZ,

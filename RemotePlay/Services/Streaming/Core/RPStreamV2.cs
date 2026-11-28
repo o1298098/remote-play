@@ -84,17 +84,9 @@ namespace RemotePlay.Services.Streaming.Core
         private Task? _receiveLoopTask;
         private Task? _sendLoopTask; // ✅ 单线程发送循环任务
         
-        // ✅ 控制/ACK 发送队列（高优先级）：单线程加密，保证 key_pos 顺序
+        // ✅ 发送队列（单线程发送循环架构，保证 key_pos 和 GMAC 严格顺序）
         private readonly Channel<SendPacketItem> _sendQueue;
         private readonly ChannelWriter<SendPacketItem> _sendQueueWriter;
-        // Feedback History 独立队列；State 用单槽最新覆盖，避免堵 ACK
-        private readonly Channel<SendPacketItem> _feedbackHistoryQueue;
-        private readonly ChannelWriter<SendPacketItem> _feedbackHistoryWriter;
-        private readonly object _pendingFeedbackStateLock = new();
-        private SendPacketItem? _pendingFeedbackState;
-        // 容量 1 + DropOldest：只负责唤醒 SendLoop，不堆积
-        private readonly Channel<byte> _feedbackWake;
-        private readonly ChannelWriter<byte> _feedbackWakeWriter;
         
         // ✅ 流断开检测
         private DateTime _lastPacketReceivedTime = DateTime.UtcNow;
@@ -148,10 +140,6 @@ namespace RemotePlay.Services.Streaming.Core
             public bool IsCongestionControl { get; set; } // 是否为拥塞控制包（需要特殊处理）
             public uint? ReliableTsn { get; set; } // 可靠 DATA 消息：发送后保留，直到主机 DATA_ACK
             public bool IsRawResend { get; set; } // 重发已算好 GMAC 的原始字节，不再改 key_pos
-            public bool IsFeedbackPacket { get; set; } // 手柄 Feedback：Packet 为未加密 payload，在 SendLoop 内加密
-            public int FeedbackType { get; set; }
-            public ushort FeedbackSequence { get; set; }
-            public byte FeedbackEventCount { get; set; }
         }
 
         // ✅ 可靠 DATA 消息重发（同 chiaki takionsendbuffer）：未确认的包每 200ms 原样重发，最多 25 次
@@ -268,34 +256,15 @@ namespace RemotePlay.Services.Streaming.Core
             _port = port;
             _cancellationToken = cancellationToken;
             
-            // ✅ 控制/ACK 队列：满则等待，不能丢
+            // ✅ 初始化发送队列（单线程发送循环架构，保证 key_pos 和 GMAC 严格顺序）
             var channelOptions = new BoundedChannelOptions(1000)
             {
                 FullMode = BoundedChannelFullMode.Wait,
-                SingleReader = true,
-                SingleWriter = false
+                SingleReader = true,  // 单线程读取（发送循环）
+                SingleWriter = false  // 多线程写入（所有 SendXXXAsync 方法）
             };
             _sendQueue = Channel.CreateBounded<SendPacketItem>(channelOptions);
             _sendQueueWriter = _sendQueue.Writer;
-
-            // History 可丢最旧；State 走单槽覆盖，不进此队列
-            var feedbackOptions = new BoundedChannelOptions(32)
-            {
-                FullMode = BoundedChannelFullMode.DropOldest,
-                SingleReader = true,
-                SingleWriter = false
-            };
-            _feedbackHistoryQueue = Channel.CreateBounded<SendPacketItem>(feedbackOptions);
-            _feedbackHistoryWriter = _feedbackHistoryQueue.Writer;
-
-            var wakeOptions = new BoundedChannelOptions(1)
-            {
-                FullMode = BoundedChannelFullMode.DropOldest,
-                SingleReader = true,
-                SingleWriter = false
-            };
-            _feedbackWake = Channel.CreateBounded<byte>(wakeOptions);
-            _feedbackWakeWriter = _feedbackWake.Writer;
 
             // ✅ 初始化 AV 处理（支持新旧两种架构）
             if (_usePipeline)
@@ -481,12 +450,6 @@ namespace RemotePlay.Services.Streaming.Core
 
             // ✅ 关闭发送队列，停止接收新的发送请求
             _sendQueueWriter.Complete();
-            _feedbackHistoryWriter.Complete();
-            _feedbackWakeWriter.Complete();
-            lock (_pendingFeedbackStateLock)
-            {
-                _pendingFeedbackState = null;
-            }
             
             // ✅ 等待所有任务退出（最多等待 2 秒，避免阻塞太久）
             var tasksToWait = new List<Task>();
@@ -715,60 +678,31 @@ namespace RemotePlay.Services.Streaming.Core
                 return;
             }
 
-            // 明文入 Feedback 侧；SendLoop 仍单线程加密。控制/ACK 队列优先，State 最新覆盖。
-            byte[] payload;
+            byte[] feedbackPacket;
             if (feedbackType == (int)HeaderType.FEEDBACK_STATE)
             {
-                payload = state != null
-                    ? ProtoHandler.FeedbackState(_session.HostType, state)
+                // 如果有 state，需要构建 state data
+                var stateData = state != null 
+                    ? ProtoHandler.FeedbackState(_session.HostType, state) 
                     : (data ?? Array.Empty<byte>());
+                feedbackPacket = FeedbackPacket.CreateFeedbackState((ushort)sequence, stateData, _cipher);
             }
             else
             {
-                payload = data ?? Array.Empty<byte>();
+                feedbackPacket = FeedbackPacket.CreateEvent((ushort)sequence, data ?? Array.Empty<byte>(), _cipher, eventCount);
             }
 
-            var item = new SendPacketItem
-            {
-                Packet = payload,
-                IsFeedbackPacket = true,
-                FeedbackType = feedbackType,
-                FeedbackSequence = (ushort)sequence,
-                FeedbackEventCount = eventCount
-            };
-
+            // ✅ 直接通过 UDP 发送反馈包，不经过 SendPacket 的通用处理
+            // Python 中的 send() 只是简单地通过 UDP socket 发送，不做任何修改
             try
             {
-                if (feedbackType == (int)HeaderType.FEEDBACK_STATE)
-                {
-                    // 只保留最新 State，不在 ACK 队列里堆积
-                    lock (_pendingFeedbackStateLock)
-                    {
-                        _pendingFeedbackState = item;
-                    }
-                    SignalFeedbackPending();
-                }
-                else
-                {
-                    if (!_feedbackHistoryWriter.TryWrite(item))
-                    {
-                        // DropOldest 下极少失败；忽略即可
-                    }
-                    SignalFeedbackPending();
-                }
+                await _udpClient.SendAsync(feedbackPacket, _remoteEndPoint);
             }
             catch (Exception ex)
             {
-                _logger.LogError(ex, "Failed to enqueue feedback packet: type={Type}, sequence={Sequence}",
+                _logger.LogError(ex, "Failed to send feedback packet: type={Type}, sequence={Sequence}", 
                     feedbackType, sequence);
             }
-
-            await Task.CompletedTask;
-        }
-
-        private void SignalFeedbackPending()
-        {
-            _feedbackWakeWriter.TryWrite(0);
         }
 
         /// <summary>
@@ -825,16 +759,9 @@ namespace RemotePlay.Services.Streaming.Core
                 return;
             }
 
-            // 拥塞统计主路径走 CongestionControlService → SendCongestionControlPacketAsync（发送队列）
-            // 此备用入口同样入队，由 SendLoop 单线程处理 cipher
             var congestionData = ProtoHandler.Congestion(received, lost);
-            var packet = new byte[15];
-            packet[0] = 0x05;
-            if (congestionData.Length >= 4)
-            {
-                System.Buffer.BlockCopy(congestionData, 0, packet, 3, Math.Min(4, congestionData.Length));
-            }
-            await SendCongestionControlPacketAsync(packet);
+            var congestionPacket = FeedbackPacket.CreateCongestion(0, congestionData, _cipher);
+            await SendRawAsync(congestionPacket);
         }
 
         #endregion
@@ -2875,7 +2802,8 @@ namespace RemotePlay.Services.Streaming.Core
         }
 
         /// <summary>
-        /// 单线程发送循环：控制/ACK 优先排空，再发最新 Feedback State / History
+        /// ✅ 单线程发送循环（保证 key_pos 和 GMAC 严格顺序）
+        /// 此方法运行在独立的发送线程中，顺序处理队列中的包
         /// </summary>
         private async Task SendLoopAsync()
         {
@@ -2883,56 +2811,37 @@ namespace RemotePlay.Services.Streaming.Core
 
             try
             {
-                while (!_cancellationToken.IsCancellationRequested && !_isStopping)
+                await foreach (var item in _sendQueue.Reader.ReadAllAsync(_cancellationToken))
                 {
-                    var didWork = false;
-
-                    // 1) 优先排空控制/ACK，避免手柄包抬高主机侧缓冲
-                    while (_sendQueue.Reader.TryRead(out var controlItem))
+                    // 如果正在停止，不再处理新包
+                    if (_isStopping)
                     {
-                        didWork = true;
-                        await ProcessSendQueueItemAsync(controlItem);
-                        if (_isStopping)
+                        break;
+                    }
+
+                    try
+                    {
+                        // ✅ 在单线程中顺序执行发送，保证 key_pos 和 GMAC 的顺序性
+                        if (item.IsRawResend)
                         {
-                            return;
+                            if (_udpClient != null && _remoteEndPoint != null)
+                            {
+                                await _udpClient.SendAsync(item.Packet, _remoteEndPoint);
+                            }
+                            continue;
+                        }
+
+                        await SendPacketInternalAsync(item.Packet, item.AdvanceBy, item.IsCongestionControl);
+
+                        if (item.ReliableTsn.HasValue)
+                        {
+                            TrackReliablePacket(item.ReliableTsn.Value, item.Packet);
                         }
                     }
-
-                    // 2) 最多取一帧最新 State
-                    SendPacketItem? stateItem = null;
-                    lock (_pendingFeedbackStateLock)
+                    catch (Exception ex)
                     {
-                        stateItem = _pendingFeedbackState;
-                        _pendingFeedbackState = null;
+                        _logger.LogWarning(ex, "Error in send loop processing packet");
                     }
-                    if (stateItem.HasValue)
-                    {
-                        didWork = true;
-                        await SendFeedbackPacketInternalAsync(stateItem.Value);
-                    }
-
-                    // 3) 再发一个 History（有则发）
-                    if (_feedbackHistoryQueue.Reader.TryRead(out var historyItem))
-                    {
-                        didWork = true;
-                        await SendFeedbackPacketInternalAsync(historyItem);
-                    }
-
-                    if (didWork)
-                    {
-                        continue;
-                    }
-
-                    // 4) 无事可做：等待控制包或 Feedback 信号
-                    using var waitCts = CancellationTokenSource.CreateLinkedTokenSource(_cancellationToken);
-                    var controlWait = _sendQueue.Reader.WaitToReadAsync(waitCts.Token).AsTask();
-                    var historyWait = _feedbackHistoryQueue.Reader.WaitToReadAsync(waitCts.Token).AsTask();
-                    var wakeWait = _feedbackWake.Reader.WaitToReadAsync(waitCts.Token).AsTask();
-                    await Task.WhenAny(controlWait, historyWait, wakeWait);
-                    waitCts.Cancel();
-
-                    // 清掉唤醒标记
-                    while (_feedbackWake.Reader.TryRead(out _)) { }
                 }
             }
             catch (OperationCanceledException)
@@ -2946,39 +2855,6 @@ namespace RemotePlay.Services.Streaming.Core
             finally
             {
                 _logger.LogDebug("Send loop ended");
-            }
-        }
-
-        private async Task ProcessSendQueueItemAsync(SendPacketItem item)
-        {
-            try
-            {
-                if (item.IsRawResend)
-                {
-                    if (_udpClient != null && _remoteEndPoint != null)
-                    {
-                        await _udpClient.SendAsync(item.Packet, _remoteEndPoint);
-                    }
-                    return;
-                }
-
-                if (item.IsFeedbackPacket)
-                {
-                    // 兼容误入控制队列的 Feedback
-                    await SendFeedbackPacketInternalAsync(item);
-                    return;
-                }
-
-                await SendPacketInternalAsync(item.Packet, item.AdvanceBy, item.IsCongestionControl);
-
-                if (item.ReliableTsn.HasValue)
-                {
-                    TrackReliablePacket(item.ReliableTsn.Value, item.Packet);
-                }
-            }
-            catch (Exception ex)
-            {
-                _logger.LogWarning(ex, "Error in send loop processing packet");
             }
         }
 
@@ -3092,39 +2968,10 @@ namespace RemotePlay.Services.Streaming.Core
         /// ✅ 内部发送方法（在单线程发送循环中调用，保证顺序性）
         /// 此方法负责计算 GMAC、更新 key_pos 和执行实际的 UDP 发送
         /// </summary>
-        private async Task SendFeedbackPacketInternalAsync(SendPacketItem item)
-        {
-            if (_cipher == null || _udpClient == null || _remoteEndPoint == null)
-            {
-                return;
-            }
-
-            try
-            {
-                byte[] feedbackPacket;
-                if (item.FeedbackType == (int)HeaderType.FEEDBACK_STATE)
-                {
-                    feedbackPacket = FeedbackPacket.CreateFeedbackState(
-                        item.FeedbackSequence, item.Packet, _cipher);
-                }
-                else
-                {
-                    feedbackPacket = FeedbackPacket.CreateEvent(
-                        item.FeedbackSequence, item.Packet, _cipher, item.FeedbackEventCount);
-                }
-
-                await _udpClient.SendAsync(feedbackPacket, _remoteEndPoint);
-            }
-            catch (Exception ex)
-            {
-                _logger.LogWarning(ex, "Failed to send feedback packet internally: type={Type}, seq={Seq}",
-                    item.FeedbackType, item.FeedbackSequence);
-            }
-        }
-
         private async Task SendPacketInternalAsync(byte[] packet, int? advanceBy, bool isCongestionControl = false)
         {
             // 注意：此方法运行在单线程发送循环中，不需要锁
+
             try
             {
                 // ✅ 处理拥塞控制包（特殊格式，需要先推进 key_pos 再计算 GMAC）
@@ -3133,7 +2980,7 @@ namespace RemotePlay.Services.Streaming.Core
                     const int CONGESTION_PACKET_SIZE = 15;
                     if (packet.Length != CONGESTION_PACKET_SIZE)
                     {
-                        _logger.LogWarning("Invalid congestion control packet size: {Size}, expected {Expected}",
+                        _logger.LogWarning("Invalid congestion control packet size: {Size}, expected {Expected}", 
                             packet.Length, CONGESTION_PACKET_SIZE);
                         return;
                     }
@@ -3207,6 +3054,7 @@ namespace RemotePlay.Services.Streaming.Core
                     _logger.LogWarning("Sending packet without tag_remote: tsn={Tsn}", _tsn);
                 }
 
+                // ✅ 执行 UDP 发送（在单线程中顺序执行，虽然 SendAsync 本身是异步的，但调用顺序是保证的）
                 if (_udpClient != null && _remoteEndPoint != null)
                 {
                     await _udpClient.SendAsync(packet, _remoteEndPoint);
