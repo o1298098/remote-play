@@ -557,12 +557,13 @@ namespace RemotePlay.Services.Controller
         }
 
         /// <summary>
-        /// 整包覆盖本地状态并立即推给 FeedbackSender（浏览器合发送）
+        /// 整包覆盖本地状态并推给 FeedbackSender（浏览器合发送）
         /// </summary>
         public Task ApplyStateAsync(ControllerStateDto dto)
         {
             ArgumentNullException.ThrowIfNull(dto);
 
+            RPStreamV2? stream;
             lock (_inputLock)
             {
                 _stickState.Buttons = dto.Buttons;
@@ -598,6 +599,18 @@ namespace RemotePlay.Services.Controller
                 {
                     ApplyTouchpadSlots_NoLock(dto.Touches);
                 }
+
+                stream = _attachedStream;
+            }
+
+            // 热路径：已附着的流直接推状态，避免每次 GetStreamAsync
+            if (stream != null)
+            {
+                lock (_inputLock)
+                {
+                    stream.UpdateControllerState(_stickState);
+                }
+                return Task.CompletedTask;
             }
 
             return PushStateAsync();

@@ -85,10 +85,9 @@ namespace RemotePlay.Services.Streaming.Core
         private Task? _sendLoopTask; // ✅ 单线程发送循环任务
         
         // ✅ 发送队列（单线程发送循环架构，保证 key_pos 和 GMAC 严格顺序）
+        // Feedback 也入此队列，在 SendLoop 内加密，避免跨线程锁拖住 ACK
         private readonly Channel<SendPacketItem> _sendQueue;
         private readonly ChannelWriter<SendPacketItem> _sendQueueWriter;
-        // Feedback 包绕过发送队列，与 SendLoop 共享 cipher/_keyPos 时必须加锁
-        private readonly object _cipherSendLock = new();
         
         // ✅ 流断开检测
         private DateTime _lastPacketReceivedTime = DateTime.UtcNow;
@@ -142,6 +141,10 @@ namespace RemotePlay.Services.Streaming.Core
             public bool IsCongestionControl { get; set; } // 是否为拥塞控制包（需要特殊处理）
             public uint? ReliableTsn { get; set; } // 可靠 DATA 消息：发送后保留，直到主机 DATA_ACK
             public bool IsRawResend { get; set; } // 重发已算好 GMAC 的原始字节，不再改 key_pos
+            public bool IsFeedbackPacket { get; set; } // 手柄 Feedback：Packet 为未加密 payload，在 SendLoop 内加密
+            public int FeedbackType { get; set; }
+            public ushort FeedbackSequence { get; set; }
+            public byte FeedbackEventCount { get; set; }
         }
 
         // ✅ 可靠 DATA 消息重发（同 chiaki takionsendbuffer）：未确认的包每 200ms 原样重发，最多 25 次
@@ -680,32 +683,39 @@ namespace RemotePlay.Services.Streaming.Core
                 return;
             }
 
-            byte[] feedbackPacket;
-            lock (_cipherSendLock)
+            // 只组明文 payload，加密与 key_pos 推进放到 SendLoop，避免和 ACK 抢锁拖高画面延迟
+            byte[] payload;
+            if (feedbackType == (int)HeaderType.FEEDBACK_STATE)
             {
-                if (feedbackType == (int)HeaderType.FEEDBACK_STATE)
-                {
-                    // 如果有 state，需要构建 state data
-                    var stateData = state != null
-                        ? ProtoHandler.FeedbackState(_session.HostType, state)
-                        : (data ?? Array.Empty<byte>());
-                    feedbackPacket = FeedbackPacket.CreateFeedbackState((ushort)sequence, stateData, _cipher);
-                }
-                else
-                {
-                    feedbackPacket = FeedbackPacket.CreateEvent((ushort)sequence, data ?? Array.Empty<byte>(), _cipher, eventCount);
-                }
+                payload = state != null
+                    ? ProtoHandler.FeedbackState(_session.HostType, state)
+                    : (data ?? Array.Empty<byte>());
+            }
+            else
+            {
+                payload = data ?? Array.Empty<byte>();
             }
 
-            // ✅ 直接通过 UDP 发送反馈包，不经过 SendPacket 的通用处理
-            // Python 中的 send() 只是简单地通过 UDP socket 发送，不做任何修改
+            var item = new SendPacketItem
+            {
+                Packet = payload,
+                IsFeedbackPacket = true,
+                FeedbackType = feedbackType,
+                FeedbackSequence = (ushort)sequence,
+                FeedbackEventCount = eventCount
+            };
+
             try
             {
-                await _udpClient.SendAsync(feedbackPacket, _remoteEndPoint);
+                await _sendQueueWriter.WriteAsync(item, _cancellationToken);
+            }
+            catch (OperationCanceledException)
+            {
+                // 停止时正常
             }
             catch (Exception ex)
             {
-                _logger.LogError(ex, "Failed to send feedback packet: type={Type}, sequence={Sequence}", 
+                _logger.LogError(ex, "Failed to enqueue feedback packet: type={Type}, sequence={Sequence}",
                     feedbackType, sequence);
             }
         }
@@ -764,13 +774,16 @@ namespace RemotePlay.Services.Streaming.Core
                 return;
             }
 
+            // 拥塞统计主路径走 CongestionControlService → SendCongestionControlPacketAsync（发送队列）
+            // 此备用入口同样入队，由 SendLoop 单线程处理 cipher
             var congestionData = ProtoHandler.Congestion(received, lost);
-            byte[] congestionPacket;
-            lock (_cipherSendLock)
+            var packet = new byte[15];
+            packet[0] = 0x05;
+            if (congestionData.Length >= 4)
             {
-                congestionPacket = FeedbackPacket.CreateCongestion(0, congestionData, _cipher);
+                System.Buffer.BlockCopy(congestionData, 0, packet, 3, Math.Min(4, congestionData.Length));
             }
-            await SendRawAsync(congestionPacket);
+            await SendCongestionControlPacketAsync(packet);
         }
 
         #endregion
@@ -2840,6 +2853,12 @@ namespace RemotePlay.Services.Streaming.Core
                             continue;
                         }
 
+                        if (item.IsFeedbackPacket)
+                        {
+                            await SendFeedbackPacketInternalAsync(item);
+                            continue;
+                        }
+
                         await SendPacketInternalAsync(item.Packet, item.AdvanceBy, item.IsCongestionControl);
 
                         if (item.ReliableTsn.HasValue)
@@ -2977,95 +2996,121 @@ namespace RemotePlay.Services.Streaming.Core
         /// ✅ 内部发送方法（在单线程发送循环中调用，保证顺序性）
         /// 此方法负责计算 GMAC、更新 key_pos 和执行实际的 UDP 发送
         /// </summary>
-        private async Task SendPacketInternalAsync(byte[] packet, int? advanceBy, bool isCongestionControl = false)
+        private async Task SendFeedbackPacketInternalAsync(SendPacketItem item)
         {
+            if (_cipher == null || _udpClient == null || _remoteEndPoint == null)
+            {
+                return;
+            }
+
             try
             {
-                // cipher/_keyPos 与 Feedback 发包共享，必须在锁内推进
-                lock (_cipherSendLock)
+                byte[] feedbackPacket;
+                if (item.FeedbackType == (int)HeaderType.FEEDBACK_STATE)
                 {
-                    // ✅ 处理拥塞控制包（特殊格式，需要先推进 key_pos 再计算 GMAC）
-                    if (isCongestionControl && _cipher != null)
-                    {
-                        const int CONGESTION_PACKET_SIZE = 15;
-                        if (packet.Length != CONGESTION_PACKET_SIZE)
-                        {
-                            _logger.LogWarning("Invalid congestion control packet size: {Size}, expected {Expected}",
-                                packet.Length, CONGESTION_PACKET_SIZE);
-                            return;
-                        }
-
-                        // 1. 先推进 key_pos（15 字节），获取新的 key_pos
-                        _cipher.AdvanceKeyPos(CONGESTION_PACKET_SIZE);
-                        var keyPos = (uint)_cipher.KeyPos;
-
-                        // 2. 更新包中的 key_pos（偏移 0x0b-0x0e）
-                        System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(
-                            packet.AsSpan(0x0b, 4), keyPos);
-
-                        // 3. 创建临时副本用于计算 GMAC
-                        var tmp = new byte[packet.Length];
-                        System.Buffer.BlockCopy(packet, 0, tmp, 0, packet.Length);
-
-                        // 4. 清零 GMAC（偏移 0x07-0x0a）和 key_pos（偏移 0x0b-0x0e）用于计算
-                        Array.Clear(tmp, 0x07, 4);  // GMAC
-                        Array.Clear(tmp, 0x0b, 4);  // key_pos
-
-                        // 5. 计算 GMAC（使用新的 key_pos）
-                        var gmac = _cipher.GetGmacAtKeyPos(tmp, keyPos);
-                        var gmacValue = System.Buffers.Binary.BinaryPrimitives.ReadUInt32BigEndian(gmac);
-
-                        // 6. 写入 GMAC（偏移 0x07-0x0a）
-                        System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(
-                            packet.AsSpan(0x07, 4), gmacValue);
-                    }
-                    // 处理普通包
-                    else if (_cipher != null)
-                    {
-                        var keyPos = (uint)_cipher.KeyPos;
-                        var tmp = new byte[packet.Length];
-                        System.Buffer.BlockCopy(packet, 0, tmp, 0, packet.Length);
-
-                        // 写入 tag_remote 和 key_pos
-                        System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(tmp.AsSpan(1, 4), _tagRemote);
-                        System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(tmp.AsSpan(9, 4), keyPos);
-
-                        // 清零 GMAC 和 key_pos 用于计算
-                        if (tmp.Length >= 13)
-                        {
-                            Array.Clear(tmp, 5, 4);  // GMAC
-                            Array.Clear(tmp, 9, 4);  // key_pos
-                        }
-
-                        // 计算 GMAC
-                        var gmac = _cipher.GetGmacAtKeyPos(tmp, keyPos);
-                        var gmacValue = System.Buffers.Binary.BinaryPrimitives.ReadUInt32BigEndian(gmac);
-
-                        // 写入 GMAC 和 key_pos
-                        System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(packet.AsSpan(1, 4), _tagRemote);
-                        System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(packet.AsSpan(5, 4), gmacValue);
-                        System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(packet.AsSpan(9, 4), keyPos);
-
-                        // ✅ 推进 key_pos（保证严格递增）
-                        var advance = advanceBy ?? (packet.Length - PacketConst.HeaderLength - 4);
-                        if (advance > 0)
-                        {
-                            _cipher.AdvanceKeyPos(advance);
-                        }
-                    }
-                    else if (_tagRemote != 0)
-                    {
-                        // 没有 cipher 但有 tag_remote，只写入 tag_remote
-                        // 注意：此时 GMAC 和 key_pos 应该保持为 0
-                        System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(packet.AsSpan(1, 4), _tagRemote);
-                    }
-                    else
-                    {
-                        _logger.LogWarning("Sending packet without tag_remote: tsn={Tsn}", _tsn);
-                    }
+                    feedbackPacket = FeedbackPacket.CreateFeedbackState(
+                        item.FeedbackSequence, item.Packet, _cipher);
+                }
+                else
+                {
+                    feedbackPacket = FeedbackPacket.CreateEvent(
+                        item.FeedbackSequence, item.Packet, _cipher, item.FeedbackEventCount);
                 }
 
-                // UDP 发送在锁外，避免阻塞 Feedback 线程
+                await _udpClient.SendAsync(feedbackPacket, _remoteEndPoint);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Failed to send feedback packet internally: type={Type}, seq={Seq}",
+                    item.FeedbackType, item.FeedbackSequence);
+            }
+        }
+
+        private async Task SendPacketInternalAsync(byte[] packet, int? advanceBy, bool isCongestionControl = false)
+        {
+            // 注意：此方法运行在单线程发送循环中，不需要锁
+            try
+            {
+                // ✅ 处理拥塞控制包（特殊格式，需要先推进 key_pos 再计算 GMAC）
+                if (isCongestionControl && _cipher != null)
+                {
+                    const int CONGESTION_PACKET_SIZE = 15;
+                    if (packet.Length != CONGESTION_PACKET_SIZE)
+                    {
+                        _logger.LogWarning("Invalid congestion control packet size: {Size}, expected {Expected}",
+                            packet.Length, CONGESTION_PACKET_SIZE);
+                        return;
+                    }
+
+                    // 1. 先推进 key_pos（15 字节），获取新的 key_pos
+                    _cipher.AdvanceKeyPos(CONGESTION_PACKET_SIZE);
+                    var keyPos = (uint)_cipher.KeyPos;
+
+                    // 2. 更新包中的 key_pos（偏移 0x0b-0x0e）
+                    System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(
+                        packet.AsSpan(0x0b, 4), keyPos);
+
+                    // 3. 创建临时副本用于计算 GMAC
+                    var tmp = new byte[packet.Length];
+                    System.Buffer.BlockCopy(packet, 0, tmp, 0, packet.Length);
+
+                    // 4. 清零 GMAC（偏移 0x07-0x0a）和 key_pos（偏移 0x0b-0x0e）用于计算
+                    Array.Clear(tmp, 0x07, 4);  // GMAC
+                    Array.Clear(tmp, 0x0b, 4);  // key_pos
+
+                    // 5. 计算 GMAC（使用新的 key_pos）
+                    var gmac = _cipher.GetGmacAtKeyPos(tmp, keyPos);
+                    var gmacValue = System.Buffers.Binary.BinaryPrimitives.ReadUInt32BigEndian(gmac);
+
+                    // 6. 写入 GMAC（偏移 0x07-0x0a）
+                    System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(
+                        packet.AsSpan(0x07, 4), gmacValue);
+                }
+                // 处理普通包
+                else if (_cipher != null)
+                {
+                    var keyPos = (uint)_cipher.KeyPos;
+                    var tmp = new byte[packet.Length];
+                    System.Buffer.BlockCopy(packet, 0, tmp, 0, packet.Length);
+
+                    // 写入 tag_remote 和 key_pos
+                    System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(tmp.AsSpan(1, 4), _tagRemote);
+                    System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(tmp.AsSpan(9, 4), keyPos);
+
+                    // 清零 GMAC 和 key_pos 用于计算
+                    if (tmp.Length >= 13)
+                    {
+                        Array.Clear(tmp, 5, 4);  // GMAC
+                        Array.Clear(tmp, 9, 4);  // key_pos
+                    }
+
+                    // 计算 GMAC
+                    var gmac = _cipher.GetGmacAtKeyPos(tmp, keyPos);
+                    var gmacValue = System.Buffers.Binary.BinaryPrimitives.ReadUInt32BigEndian(gmac);
+
+                    // 写入 GMAC 和 key_pos
+                    System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(packet.AsSpan(1, 4), _tagRemote);
+                    System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(packet.AsSpan(5, 4), gmacValue);
+                    System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(packet.AsSpan(9, 4), keyPos);
+
+                    // ✅ 推进 key_pos（在单线程中顺序执行，保证严格递增）
+                    var advance = advanceBy ?? (packet.Length - PacketConst.HeaderLength - 4);
+                    if (advance > 0)
+                    {
+                        _cipher.AdvanceKeyPos(advance);
+                    }
+                }
+                else if (_tagRemote != 0)
+                {
+                    // 没有 cipher 但有 tag_remote，只写入 tag_remote
+                    // 注意：此时 GMAC 和 key_pos 应该保持为 0
+                    System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(packet.AsSpan(1, 4), _tagRemote);
+                }
+                else
+                {
+                    _logger.LogWarning("Sending packet without tag_remote: tsn={Tsn}", _tsn);
+                }
+
                 if (_udpClient != null && _remoteEndPoint != null)
                 {
                     await _udpClient.SendAsync(packet, _remoteEndPoint);
