@@ -147,6 +147,17 @@ namespace RemotePlay.Services.Controller
             return Task.CompletedTask;
         }
 
+        public Task ApplyControllerStateAsync(Guid sessionId, ControllerStateDto state, CancellationToken ct = default)
+        {
+            if (!_controllers.TryGetValue(sessionId, out var controller))
+            {
+                _logger.LogWarning("No controller connected for session {SessionId}", sessionId);
+                return Task.CompletedTask;
+            }
+
+            return controller.ApplyStateAsync(state);
+        }
+
         public Task SetMotionAsync(Guid sessionId, float gyroX, float gyroY, float gyroZ, float accelX, float accelY, float accelZ,
             float orientX, float orientY, float orientZ, float orientW)
         {
@@ -545,6 +556,94 @@ namespace RemotePlay.Services.Controller
             }
         }
 
+        /// <summary>
+        /// 整包覆盖本地状态并立即推给 FeedbackSender（浏览器合发送）
+        /// </summary>
+        public Task ApplyStateAsync(ControllerStateDto dto)
+        {
+            ArgumentNullException.ThrowIfNull(dto);
+
+            lock (_inputLock)
+            {
+                _stickState.Buttons = dto.Buttons;
+                _stickState.Left = new StickState(
+                    Math.Clamp(dto.LeftX, -1f, 1f),
+                    Math.Clamp(dto.LeftY, -1f, 1f));
+                _stickState.Right = new StickState(
+                    Math.Clamp(dto.RightX, -1f, 1f),
+                    Math.Clamp(dto.RightY, -1f, 1f));
+
+                _analogL2 = NormalizeTrigger(dto.L2);
+                _analogR2 = NormalizeTrigger(dto.R2);
+                _digitalL2 = dto.DigitalL2;
+                _digitalR2 = dto.DigitalR2;
+                RefreshTriggers_NoLock();
+
+                if (dto.HasMotion)
+                {
+                    _stickState.GyroX = dto.GyroX;
+                    _stickState.GyroY = dto.GyroY;
+                    _stickState.GyroZ = dto.GyroZ;
+                    _stickState.AccelX = dto.AccelX;
+                    _stickState.AccelY = dto.AccelY;
+                    _stickState.AccelZ = dto.AccelZ;
+                    _stickState.OrientX = dto.OrientX;
+                    _stickState.OrientY = dto.OrientY;
+                    _stickState.OrientZ = dto.OrientZ;
+                    _stickState.OrientW = dto.OrientW;
+                    _stickState.HasMotion = true;
+                }
+
+                if (dto.Touches != null)
+                {
+                    ApplyTouchpadSlots_NoLock(dto.Touches);
+                }
+            }
+
+            return PushStateAsync();
+        }
+
+        private void ApplyTouchpadSlots_NoLock(IReadOnlyList<TouchpadSlotInput> slots)
+        {
+            var touches = (Models.PlayStation.ControllerTouch[])_stickState.Touches.Clone();
+            for (int slot = 0; slot < _touchSlotIds.Length; slot++)
+            {
+                var input = slot < slots.Count ? slots[slot] : null;
+                int index = _touchSlotIds[slot] >= 0 ? Array.FindIndex(touches, t => t.Id == _touchSlotIds[slot]) : -1;
+
+                bool restarted = input != null && input.Down && index >= 0 && input.Contact != _touchSlotContacts[slot];
+                if (index >= 0 && (input == null || !input.Down || restarted))
+                {
+                    touches[index] = new Models.PlayStation.ControllerTouch { Id = -1 };
+                    _touchSlotIds[slot] = -1;
+                    index = -1;
+                }
+
+                if (input == null || !input.Down)
+                {
+                    continue;
+                }
+
+                var x = (ushort)Math.Clamp(input.X, 0, TOUCHPAD_MAX_X);
+                var y = (ushort)Math.Clamp(input.Y, 0, TOUCHPAD_MAX_Y);
+                if (index < 0)
+                {
+                    index = Array.FindIndex(touches, t => t.Id < 0);
+                    if (index < 0)
+                    {
+                        continue;
+                    }
+                    _touchSlotIds[slot] = _touchIdNext;
+                    _touchSlotContacts[slot] = input.Contact;
+                    _touchIdNext = (_touchIdNext + 1) & 0x7f;
+                }
+
+                touches[index] = new Models.PlayStation.ControllerTouch { Id = _touchSlotIds[slot], X = x, Y = y };
+            }
+
+            _stickState.Touches = touches;
+        }
+
         private void SetButton(FeedbackEvent.ButtonType button, bool pressed)
         {
             lock (_inputLock)
@@ -602,47 +701,9 @@ namespace RemotePlay.Services.Controller
             bool changed = false;
             lock (_inputLock)
             {
-                var touches = (Models.PlayStation.ControllerTouch[])_stickState.Touches.Clone();
-                for (int slot = 0; slot < _touchSlotIds.Length; slot++)
-                {
-                    var input = slot < slots.Count ? slots[slot] : null;
-                    int index = _touchSlotIds[slot] >= 0 ? Array.FindIndex(touches, t => t.Id == _touchSlotIds[slot]) : -1;
-
-                    bool restarted = input != null && input.Down && index >= 0 && input.Contact != _touchSlotContacts[slot];
-                    if (index >= 0 && (input == null || !input.Down || restarted))
-                    {
-                        touches[index] = new Models.PlayStation.ControllerTouch { Id = -1 };
-                        _touchSlotIds[slot] = -1;
-                        index = -1;
-                    }
-
-                    if (input == null || !input.Down)
-                    {
-                        continue;
-                    }
-
-                    var x = (ushort)Math.Clamp(input.X, 0, TOUCHPAD_MAX_X);
-                    var y = (ushort)Math.Clamp(input.Y, 0, TOUCHPAD_MAX_Y);
-                    if (index < 0)
-                    {
-                        index = Array.FindIndex(touches, t => t.Id < 0);
-                        if (index < 0)
-                        {
-                            continue;
-                        }
-                        _touchSlotIds[slot] = _touchIdNext;
-                        _touchSlotContacts[slot] = input.Contact;
-                        _touchIdNext = (_touchIdNext + 1) & 0x7f;
-                    }
-
-                    touches[index] = new Models.PlayStation.ControllerTouch { Id = _touchSlotIds[slot], X = x, Y = y };
-                }
-
-                if (!touches.AsSpan().SequenceEqual(_stickState.Touches))
-                {
-                    _stickState.Touches = touches;
-                    changed = true;
-                }
+                var before = (Models.PlayStation.ControllerTouch[])_stickState.Touches.Clone();
+                ApplyTouchpadSlots_NoLock(slots);
+                changed = !before.AsSpan().SequenceEqual(_stickState.Touches);
             }
 
             if (changed)

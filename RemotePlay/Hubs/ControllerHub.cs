@@ -122,7 +122,15 @@ namespace RemotePlay.Hubs
         }
 
         /// <summary>
-        /// 按键操作（低延迟版本）
+        /// 应用完整手柄快照（串流主路径，客户端用 send 调用）
+        /// </summary>
+        public Task ApplyControllerState(Guid sessionId, ControllerStateDto state)
+        {
+            return _controllerService.ApplyControllerStateAsync(sessionId, state);
+        }
+
+        /// <summary>
+        /// 按键操作（调试/REST 备用；串流页主路径走 ApplyControllerState）
         /// </summary>
         public async Task Button(Guid sessionId, string button, string? action = "tap", int? delayMs = 100)
         {
@@ -147,9 +155,6 @@ namespace RemotePlay.Hubs
                     buttonType,
                     buttonAction,
                     delayMs ?? 100);
-
-                // 不等待响应，直接返回成功（降低延迟）
-                await Clients.Caller.SendAsync("ButtonSent", true);
             }
             catch (Exception ex)
             {

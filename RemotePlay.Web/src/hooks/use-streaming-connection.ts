@@ -867,32 +867,9 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
 
     const cleanup = createKeyboardHandler(
       async (buttonName: string, action: 'press' | 'release') => {
-        console.log('🎮 键盘控制触发:', buttonName, action, {
-          isConnected: controllerService.isConnected(),
-          buttonName,
-          action,
-        })
-
         try {
-          let retries = 0
-          const maxRetries = 10
-          while (!controllerService.isConnected() && retries < maxRetries) {
-            await new Promise((resolve) => setTimeout(resolve, 100))
-            retries++
-          }
-
-          if (!controllerService.isConnected()) {
-            console.warn('⚠️ 控制器未就绪，但尝试发送按键:', buttonName, action)
-          }
-
-          console.log('📤 发送按钮命令:', buttonName, action)
-          if (action === 'press') {
-            await controllerService.sendButton(buttonName, 'press')
-            console.log('✅ 按钮命令发送成功:', buttonName, 'press')
-          } else {
-            await controllerService.sendButton(buttonName, 'release')
-            console.log('✅ 按钮命令发送成功:', buttonName, 'release')
-          }
+          // 只写本地快照；断线期间也保留按键位，重连后合发送会带上
+          await controllerService.sendButton(buttonName, action)
         } catch (error) {
           console.error('❌ 键盘控制失败:', error, '按钮:', buttonName, '动作:', action)
         }
@@ -984,15 +961,13 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
     }
 
     const sendLatest = () => {
-      if (!isConnectedRef.current || !controllerService.isConnected()) {
+      // 只写本地快照；是否真正发到服务器由 controllerService 合发送循环决定
+      if (!isConnectedRef.current) {
         return
       }
 
-      // 检查是否有虚拟摇杆激活（即使没有实体手柄，虚拟摇杆也应该能工作）
-      // 使用全局虚拟摇杆状态
       const hasVirtualJoystickActive = virtualJoystickActiveState.left || virtualJoystickActiveState.right
-      
-      // 如果没有实体手柄启用，且没有虚拟摇杆激活，则不发送
+
       if ((!gamepadEnabledRef.current || !isGamepadEnabled) && !hasVirtualJoystickActive) {
         return
       }
@@ -1009,20 +984,15 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
         Math.abs(normalized.rightY - lastSent.rightY)
       const triggerDiff = Math.abs(normalized.l2 - lastSent.l2) + Math.abs(normalized.r2 - lastSent.r2)
       const shouldHeartbeat = now - lastSent.timestamp >= MAX_HEARTBEAT_INTERVAL_MS
-      // 虚拟摇杆激活时，应该持续发送，即使值变化很小（模拟真实摇杆的行为）
       const shouldSendSticks = hasVirtualJoystickActive || stickDiff > AXIS_DEADZONE || shouldHeartbeat
       const shouldSendTriggers = triggerDiff > TRIGGER_DEADZONE || shouldHeartbeat
 
       if (shouldSendSticks) {
-        controllerService.sendSticks(normalized.leftX, normalized.leftY, normalized.rightX, normalized.rightY).catch((error) => {
-          console.error('❌ 发送摇杆输入失败:', error)
-        })
+        void controllerService.sendSticks(normalized.leftX, normalized.leftY, normalized.rightX, normalized.rightY)
       }
 
       if (shouldSendTriggers) {
-        controllerService.sendTriggers(normalized.l2, normalized.r2).catch((error) => {
-          console.error('❌ 发送扳机压力失败:', error)
-        })
+        void controllerService.sendTriggers(normalized.l2, normalized.r2)
       }
 
       if (shouldSendSticks || shouldSendTriggers) {
@@ -1037,8 +1007,6 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
 
   const handleGamepadInput = useCallback(
     async (event: GamepadInputEvent) => {
-      // 只检查基本连接状态，不强制要求 controllerService.isConnected()
-      // 因为 sendButton 内部会处理连接状态检查和重连
       if (!isConnectedRef.current || !gamepadEnabledRef.current || !isGamepadEnabled) {
         return
       }
@@ -1050,22 +1018,13 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
           const isPressed = buttonState.pressed
           const psButtonName = PS5_BUTTON_MAP[buttonIndex as GamepadButton]
 
+          // L2/R2 只走模拟扳机，避免数字键把扳机锁死在满行程
           if (buttonIndex === GamepadButton.LeftTrigger) {
             setTriggerPressure('l2', buttonState.value ?? 0)
           } else if (buttonIndex === GamepadButton.RightTrigger) {
             setTriggerPressure('r2', buttonState.value ?? 0)
-          }
-
-          if (psButtonName) {
-            const action = isPressed ? 'press' : 'release'
-            // 不等待 sendButton 完成，避免阻塞其他按键处理
-            // sendButton 内部会处理连接状态检查和重连
-            controllerService.sendButton(psButtonName, action).catch((error) => {
-              // 只记录非连接相关的错误
-              if (error?.message && !error.message.includes('connection') && !error.message.includes('closed')) {
-                console.error('❌ 发送手柄按键失败:', error)
-              }
-            })
+          } else if (psButtonName && psButtonName !== 'l2' && psButtonName !== 'r2') {
+            void controllerService.sendButton(psButtonName, isPressed ? 'press' : 'release')
           } else if (buttonIndex >= 12 && buttonIndex <= 15) {
             const dpadMap: Record<number, string> = {
               12: 'up',
@@ -1075,56 +1034,20 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
             }
             const dpadButton = dpadMap[buttonIndex]
             if (dpadButton) {
-              const action = isPressed ? 'press' : 'release'
-              // 不等待 sendButton 完成，避免阻塞其他按键处理
-              controllerService.sendButton(dpadButton, action).catch((error) => {
-                // 只记录非连接相关的错误
-                if (error?.message && !error.message.includes('connection') && !error.message.includes('closed')) {
-                  console.error('❌ 发送手柄按键失败:', error)
-                }
-              })
+              void controllerService.sendButton(dpadButton, isPressed ? 'press' : 'release')
             }
           }
         }
 
+        // 轴变化只更新本地 stick 状态，由 8ms 合发送循环统一写出
         if (event.axisIndex !== undefined && event.axisValue !== undefined) {
           handleGamepadAxis(event.axisIndex, event.axisValue)
-
-          const now = performance.now()
-          const normalized = getNormalizedState()
-          const lastSent = lastSentRef.current
-          const stickDiff =
-            Math.abs(normalized.leftX - lastSent.leftX) +
-            Math.abs(normalized.leftY - lastSent.leftY) +
-            Math.abs(normalized.rightX - lastSent.rightX) +
-            Math.abs(normalized.rightY - lastSent.rightY)
-          const triggerDiff = Math.abs(normalized.l2 - lastSent.l2) + Math.abs(normalized.r2 - lastSent.r2)
-          // 使用与发送逻辑相同的心跳间隔（MAX_HEARTBEAT_INTERVAL_MS）
-          const shouldHeartbeat = now - lastSent.timestamp >= MAX_HEARTBEAT_INTERVAL_MS
-          const shouldSendSticks = stickDiff > AXIS_DEADZONE || shouldHeartbeat
-          const shouldSendTriggers = triggerDiff > TRIGGER_DEADZONE || shouldHeartbeat
-
-          if (shouldSendSticks) {
-            controllerService.sendSticks(normalized.leftX, normalized.leftY, normalized.rightX, normalized.rightY).catch((error) => {
-              console.error('❌ 发送摇杆输入失败:', error)
-            })
-          }
-
-          if (shouldSendTriggers) {
-            controllerService.sendTriggers(normalized.l2, normalized.r2).catch((error) => {
-              console.error('❌ 发送扳机压力失败:', error)
-            })
-          }
-
-          if (shouldSendSticks || shouldSendTriggers) {
-            lastSentRef.current = { ...normalized, timestamp: now }
-          }
         }
       } catch (error) {
         console.error('❌ 手柄输入处理失败:', error)
       }
     },
-    [getNormalizedState, isGamepadEnabled, setTriggerPressure]
+    [handleGamepadAxis, isGamepadEnabled, setTriggerPressure]
   )
 
   const disconnect = useCallback(() => {
