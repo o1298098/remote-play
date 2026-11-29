@@ -42,6 +42,9 @@ interface ConnectOptions {
 const WEBRTC_REBUILD_STALL_MS = 6000
 const WEBRTC_REBUILD_MIN_FRAMES_RECEIVED = 120
 const WEBRTC_REBUILD_COOLDOWN_MS = 30000
+/** PS5 从待机唤醒到可发现就绪可能较慢，给足等待时间 */
+const DEVICE_READY_TIMEOUT_MS = 90000
+const DEVICE_READY_CHECK_INTERVAL_MS = 1000
 
 interface InboundVideoStatsLike {
   type?: string
@@ -792,11 +795,11 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
 
       if (needWaitForReady) {
         setConnectionState(t('streaming.connection.state.waitingReady'))
-        const timeout = 30000
-        const checkInterval = 1000
+        const timeout = DEVICE_READY_TIMEOUT_MS
+        const checkInterval = DEVICE_READY_CHECK_INTERVAL_MS
         const startTime = Date.now()
 
-        console.log('🔄 开始主动查询设备状态...')
+        console.log(`🔄 开始主动查询设备状态（最长等待 ${Math.floor(timeout / 1000)} 秒）...`)
 
         while (Date.now() - startTime < timeout) {
           try {
