@@ -147,9 +147,6 @@ namespace RemotePlay.Hubs
                     buttonType,
                     buttonAction,
                     delayMs ?? 100);
-
-                // 不等待响应，直接返回成功（降低延迟）
-                await Clients.Caller.SendAsync("ButtonSent", true);
             }
             catch (Exception ex)
             {
@@ -177,9 +174,6 @@ namespace RemotePlay.Hubs
                     axis,
                     value,
                     point);
-
-                // 不等待响应，直接返回成功（降低延迟）
-                await Clients.Caller.SendAsync("StickSent", true);
             }
             catch (Exception ex)
             {
@@ -325,7 +319,6 @@ namespace RemotePlay.Hubs
             try
             {
                 await _controllerService.StickAsync(sessionId, "left", null, null, (x, y));
-                await Clients.Caller.SendAsync("StickSent", true);
             }
             catch (Exception ex)
             {
@@ -342,7 +335,6 @@ namespace RemotePlay.Hubs
             try
             {
                 await _controllerService.StickAsync(sessionId, "right", null, null, (x, y));
-                await Clients.Caller.SendAsync("StickSent", true);
             }
             catch (Exception ex)
             {
@@ -378,8 +370,6 @@ namespace RemotePlay.Hubs
                     await _controllerService.StickAsync(sessionId, "right", null, null, (newRightX, newRightY));
                 }
 
-                // 不等待响应，直接返回成功（降低延迟）
-                await Clients.Caller.SendAsync("BatchStickSent", true);
             }
             catch (Exception ex)
             {

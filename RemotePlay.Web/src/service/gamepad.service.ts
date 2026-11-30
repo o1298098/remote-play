@@ -264,15 +264,20 @@ export class GamepadService {
     const previousAxes = this.previousAxisStates.get(gamepad.index) || []
 
     // 检查按钮状态变化
+    // 数字键只在 press/release 边沿发事件；L2/R2 才跟模拟量变化，避免扳机抖动刷爆 SignalR
     for (let i = 0; i < gamepad.buttons.length; i++) {
       const button = gamepad.buttons[i]
       const previousPressed = previousButtons[i] || false
       const previousValue = previousButtonValues[i] ?? 0
       const currentPressed = button.pressed
       const currentValue = button.value
-      const valueChanged = Math.abs(currentValue - previousValue) > 0.00001
+      const isAnalogTrigger =
+        i === GamepadButton.LeftTrigger || i === GamepadButton.RightTrigger
+      const pressedChanged = previousPressed !== currentPressed
+      const valueChanged =
+        isAnalogTrigger && Math.abs(currentValue - previousValue) > 0.01
 
-      if (previousPressed !== currentPressed || valueChanged) {
+      if (pressedChanged || valueChanged) {
         this.notifyInput({
           gamepadIndex: gamepad.index,
           buttonIndex: i,
@@ -283,8 +288,6 @@ export class GamepadService {
           },
         })
         previousButtons[i] = currentPressed
-        previousButtonValues[i] = currentValue
-      } else {
         previousButtonValues[i] = currentValue
       }
     }

@@ -322,6 +322,8 @@ namespace RemotePlay.Services.Controller
             private CancellationTokenSource? _cts;
             private Task? _workerTask;
             private readonly SemaphoreSlim _shouldSend = new(0);
+            /// <summary>串行化按键改位+推送，避免并行 Hub 下 press/release 边沿被合并丢掉</summary>
+            private readonly SemaphoreSlim _buttonPushLock = new(1, 1);
             private long _lastUpdateTicks = 0;
 
             public ControllerState StickState => _stickState;
@@ -448,16 +450,42 @@ namespace RemotePlay.Services.Controller
                 _logger.LogDebug("Sending button event: button={Button}, action={Action}, delay={DelayMs}ms, session={SessionId}", 
                     button, action, delayMs, _sessionId);
 
-                // 按键并入控制器状态，由 FeedbackSender 统一生成带序号的 History 事件，
-                // 保证按键和扳机共用一条序号流
-                SetButton(button, pressed: action != IControllerService.ButtonAction.RELEASE);
-                await PushStateAsync();
-
-                // 如果是TAP，延迟后发送释放
+                // 按键并入控制器状态，由 FeedbackSender 统一生成带序号的 History 事件。
+                // 闸门只包住「改键+推送」；TAP 的 Delay 在闸门外，避免堵住其它按键。
                 if (action == IControllerService.ButtonAction.TAP)
                 {
+                    await PushButtonEdgeAsync(button, pressed: true, ct);
                     await Task.Delay(delayMs, ct);
-                    await ButtonAsync(button, IControllerService.ButtonAction.RELEASE, 0, ct);
+                    await PushButtonEdgeAsync(button, pressed: false, ct);
+                    return;
+                }
+
+                await PushButtonEdgeAsync(
+                    button,
+                    pressed: action != IControllerService.ButtonAction.RELEASE,
+                    ct);
+            }
+
+            private async Task PushButtonEdgeAsync(
+                FeedbackEvent.ButtonType button,
+                bool pressed,
+                CancellationToken ct)
+            {
+                await _buttonPushLock.WaitAsync(ct);
+                try
+                {
+                    ControllerState snapshot;
+                    lock (_inputLock)
+                    {
+                        SetButton_NoLock(button, pressed);
+                        snapshot = _stickState.Clone();
+                    }
+
+                    await PushStateSnapshotAsync(snapshot);
+                }
+                finally
+                {
+                    _buttonPushLock.Release();
                 }
             }
 
@@ -549,28 +577,33 @@ namespace RemotePlay.Services.Controller
         {
             lock (_inputLock)
             {
-                switch (button)
-                {
-                    case FeedbackEvent.ButtonType.L2:
-                        _digitalL2 = pressed;
-                        RefreshTriggers_NoLock();
-                        return;
-                    case FeedbackEvent.ButtonType.R2:
-                        _digitalR2 = pressed;
-                        RefreshTriggers_NoLock();
-                        return;
-                }
-
-                var mask = GetButtonMask(button);
-                if (mask == 0)
-                {
-                    return;
-                }
-
-                _stickState.Buttons = pressed
-                    ? _stickState.Buttons | mask
-                    : _stickState.Buttons & ~mask;
+                SetButton_NoLock(button, pressed);
             }
+        }
+
+        private void SetButton_NoLock(FeedbackEvent.ButtonType button, bool pressed)
+        {
+            switch (button)
+            {
+                case FeedbackEvent.ButtonType.L2:
+                    _digitalL2 = pressed;
+                    RefreshTriggers_NoLock();
+                    return;
+                case FeedbackEvent.ButtonType.R2:
+                    _digitalR2 = pressed;
+                    RefreshTriggers_NoLock();
+                    return;
+            }
+
+            var mask = GetButtonMask(button);
+            if (mask == 0)
+            {
+                return;
+            }
+
+            _stickState.Buttons = pressed
+                ? _stickState.Buttons | mask
+                : _stickState.Buttons & ~mask;
         }
 
         public void SetMotion(float gyroX, float gyroY, float gyroZ, float accelX, float accelY, float accelZ,
@@ -663,18 +696,36 @@ namespace RemotePlay.Services.Controller
 
         private async Task PushStateAsync()
         {
-            var stream = await _streamingService.GetStreamAsync(_sessionId);
-            if (stream == null)
-            {
-                _logger.LogWarning("Cannot send controller state: stream not found, session={SessionId}", _sessionId);
-                return;
-            }
-
-            AttachStream(stream);
+            ControllerState snapshot;
             lock (_inputLock)
             {
-                stream.UpdateControllerState(_stickState);
+                snapshot = _stickState.Clone();
             }
+
+            await PushStateSnapshotAsync(snapshot);
+        }
+
+        private async Task PushStateSnapshotAsync(ControllerState snapshot)
+        {
+            RPStreamV2? stream;
+            lock (_streamSubscriptionLock)
+            {
+                stream = _attachedStream;
+            }
+
+            if (stream == null)
+            {
+                stream = await _streamingService.GetStreamAsync(_sessionId);
+                if (stream == null)
+                {
+                    _logger.LogWarning("Cannot send controller state: stream not found, session={SessionId}", _sessionId);
+                    return;
+                }
+
+                AttachStream(stream);
+            }
+
+            stream.UpdateControllerState(snapshot);
         }
 
             public void UpdateSticks()

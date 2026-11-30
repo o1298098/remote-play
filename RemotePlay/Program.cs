@@ -134,6 +134,7 @@ builder.Services.AddSignalR(options =>
     options.EnableDetailedErrors = builder.Environment.IsDevelopment();
     options.MaximumReceiveMessageSize = 1024 * 1024; // 1MB
     options.StreamBufferCapacity = 10; // 流缓冲区容量
+    options.MaximumParallelInvocationsPerClient = 4;
 })
 .AddJsonProtocol(options =>
 {

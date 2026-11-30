@@ -1053,18 +1053,15 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
           const isPressed = buttonState.pressed
           const psButtonName = PS5_BUTTON_MAP[buttonIndex as GamepadButton]
 
+          // L2/R2 只走模拟扳机；再发 Button 会把数字键锁死满行程，并在拖动时刷爆 Hub 队列
           if (buttonIndex === GamepadButton.LeftTrigger) {
             setTriggerPressure('l2', buttonState.value ?? 0)
           } else if (buttonIndex === GamepadButton.RightTrigger) {
             setTriggerPressure('r2', buttonState.value ?? 0)
-          }
-
-          if (psButtonName) {
+          } else if (psButtonName && psButtonName !== 'l2' && psButtonName !== 'r2') {
             const action = isPressed ? 'press' : 'release'
             // 不等待 sendButton 完成，避免阻塞其他按键处理
-            // sendButton 内部会处理连接状态检查和重连
             controllerService.sendButton(psButtonName, action).catch((error) => {
-              // 只记录非连接相关的错误
               if (error?.message && !error.message.includes('connection') && !error.message.includes('closed')) {
                 console.error('❌ 发送手柄按键失败:', error)
               }

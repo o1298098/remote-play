@@ -373,70 +373,18 @@ export class ControllerService {
     action: ControllerButtonAction = 'tap',
     delayMs: number = 0
   ): Promise<void> {
-    // 如果正在连接，等待连接完成（最多等待2秒）
-    if (this.isConnecting) {
-      console.warn('⚠️ SignalR 正在连接中，等待完成...')
-      for (let i = 0; i < 20; i++) {
-        await new Promise((resolve) => setTimeout(resolve, 100))
-        if (!this.isConnecting) {
-          break
-        }
-      }
-    }
-
-    // 检查 SignalR 连接状态
-    const isConnected =
-      this.connection &&
-      this.connection.state === signalR.HubConnectionState.Connected
-
-    if (!isConnected) {
-      // 如果正在连接，再等待一下
-      if (this.isConnecting) {
-        console.warn('⚠️ SignalR 连接仍在进行中，等待完成...')
-        await new Promise((resolve) => setTimeout(resolve, 500))
-      }
-
-      // 再次检查连接状态
-      const stillNotConnected =
-        !this.connection ||
-        this.connection.state !== signalR.HubConnectionState.Connected
-
-      if (stillNotConnected && !this.isConnecting && this.sessionId) {
-        // 只有在不在连接中时才尝试连接
-        console.warn('⚠️ SignalR 连接断开，尝试重新连接...')
-        await this.connect(this.sessionId)
-
-        // 再次检查连接状态
-        const reconnectSuccess =
-          this.connection &&
-          this.connection.state === signalR.HubConnectionState.Connected
-
-        if (!reconnectSuccess) {
-          throw new Error('SignalR 重连失败')
-        }
-      } else if (stillNotConnected) {
-        throw new Error('SignalR 连接不可用')
-      }
-    }
-
-    if (!this.connection || this.connection.state !== signalR.HubConnectionState.Connected) {
+    // 热路径：未连上就快速失败，避免在重连等待里把后续按键拖死
+    if (
+      !this.connection ||
+      this.connection.state !== signalR.HubConnectionState.Connected ||
+      !this.sessionId
+    ) {
       throw new Error('SignalR 连接不可用')
     }
 
-    if (!this.sessionId) {
-      throw new Error('没有活动的 Remote Play Session')
-    }
-
     const actualDelay = action === 'tap' ? delayMs || 100 : delayMs || 0
-    console.log('📤 SignalR 调用 Button:', {
-      sessionId: this.sessionId,
-      buttonName,
-      action,
-      delayMs: actualDelay,
-      connectionState: this.connection?.state,
-    })
-    await this.connection.invoke('Button', this.sessionId, buttonName, action, actualDelay)
-    console.log('✅ SignalR Button 调用成功')
+    // 单向 send：不阻塞等待服务端完成，降低按键延迟
+    await this.connection.send('Button', this.sessionId, buttonName, action, actualDelay)
   }
 
   /**
@@ -484,35 +432,19 @@ export class ControllerService {
     const clampedX = Math.max(-1, Math.min(1, x))
     const clampedY = Math.max(-1, Math.min(1, y))
 
-    // 减少日志输出，避免控制台刷屏（只在值较大时记录）
     try {
-      // 调用后端的摇杆 API
-      if (stickType === 'left') {
-        await this.connection.invoke('SetLeftStick', this.sessionId, clampedX, clampedY)
-      } else {
-        await this.connection.invoke('SetRightStick', this.sessionId, clampedX, clampedY)
-      }
+      const method = stickType === 'left' ? 'SetLeftStick' : 'SetRightStick'
+      await this.connection.send(method, this.sessionId, clampedX, clampedY)
     } catch (error: any) {
-      // 如果错误是因为连接已关闭，静默处理（不记录错误）
       if (
         error?.message?.includes('connection being closed') ||
         error?.message?.includes('connection closed') ||
         error?.message?.includes('Invocation canceled')
       ) {
-        // 连接已关闭，这是正常的断开流程，不需要记录错误
         return
       }
 
       console.error('❌ SignalR Stick 调用失败:', error)
-      // 如果 SignalR 失败且连接仍然可用，尝试使用 HTTP API 备用方案
-      if (this.connection && this.connection.state === signalR.HubConnectionState.Connected && this.sessionId) {
-        try {
-          await sendControllerStickHTTP(this.sessionId, stickType, clampedX, clampedY)
-        } catch (httpError) {
-          console.error('❌ HTTP Stick 调用也失败:', httpError)
-          // 不抛出错误，静默失败
-        }
-      }
     }
   }
 
@@ -569,32 +501,24 @@ export class ControllerService {
     const clampedRightY = Math.max(-1, Math.min(1, rightY))
 
     try {
-      // 使用 SetSticks 方法同时发送左右摇杆（推荐方法）
-      await this.connection.invoke('SetSticks', this.sessionId, clampedLeftX, clampedLeftY, clampedRightX, clampedRightY)
+      await this.connection.send(
+        'SetSticks',
+        this.sessionId,
+        clampedLeftX,
+        clampedLeftY,
+        clampedRightX,
+        clampedRightY
+      )
     } catch (error: any) {
-      // 如果错误是因为连接已关闭，静默处理（不记录错误）
       if (
         error?.message?.includes('connection being closed') ||
         error?.message?.includes('connection closed') ||
         error?.message?.includes('Invocation canceled')
       ) {
-        // 连接已关闭，这是正常的断开流程，不需要记录错误
         return
       }
 
       console.error('❌ SignalR SetSticks 调用失败:', error)
-      // 如果 SetSticks 失败，尝试使用单独的 SetLeftStick 和 SetRightStick 方法
-      if (this.connection && this.connection.state === signalR.HubConnectionState.Connected && this.sessionId) {
-        try {
-          await Promise.all([
-            this.connection.invoke('SetLeftStick', this.sessionId, clampedLeftX, clampedLeftY),
-            this.connection.invoke('SetRightStick', this.sessionId, clampedRightX, clampedRightY),
-          ])
-        } catch (fallbackError) {
-          console.error('❌ 备用摇杆方法也失败:', fallbackError)
-          // 不抛出错误，静默失败
-        }
-      }
     }
   }
 
@@ -640,7 +564,7 @@ export class ControllerService {
     const clampedR2 = Math.max(0, Math.min(1, r2))
 
     try {
-      await this.connection.invoke('SetTriggers', this.sessionId, clampedL2, clampedR2)
+      await this.connection.send('SetTriggers', this.sessionId, clampedL2, clampedR2)
     } catch (error: any) {
       if (
         error?.message?.includes('connection being closed') ||
@@ -651,15 +575,6 @@ export class ControllerService {
       }
 
       console.error('❌ SignalR SetTriggers 调用失败:', error)
-      if (this.connection && this.connection.state === signalR.HubConnectionState.Connected && this.sessionId) {
-        console.log('🔄 尝试使用 HTTP Trigger 备用方案...')
-        try {
-          await sendControllerTriggersHTTP(this.sessionId, clampedL2, clampedR2)
-          console.log('✅ HTTP Trigger 调用成功')
-        } catch (httpError) {
-          console.error('❌ HTTP Trigger 调用也失败:', httpError)
-        }
-      }
     }
   }
 
