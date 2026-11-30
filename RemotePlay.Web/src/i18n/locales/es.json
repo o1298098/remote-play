@@ -586,7 +586,8 @@
         "upload": "Velocidad de carga",
         "videoBitrate": "Velocidad de bits de video",
         "resolution": "Resolución",
-        "latency": "Latencia",
+        "latency": "RTT de red",
+        "jitterBuffer": "Búfer de jitter",
         "fps": "Velocidad de fotogramas",
         "duration": "Duración"
       },

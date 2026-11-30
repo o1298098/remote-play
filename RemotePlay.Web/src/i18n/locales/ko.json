@@ -586,7 +586,8 @@
         "upload": "업로드 속도",
         "videoBitrate": "비디오 비트레이트",
         "resolution": "해상도",
-        "latency": "지연 시간",
+        "latency": "네트워크 RTT",
+        "jitterBuffer": "지터 버퍼",
         "fps": "프레임 속도",
         "duration": "시간"
       },

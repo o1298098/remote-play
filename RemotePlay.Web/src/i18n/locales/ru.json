@@ -586,7 +586,8 @@
         "upload": "Скорость выгрузки",
         "videoBitrate": "Битрейт видео",
         "resolution": "Разрешение",
-        "latency": "Задержка",
+        "latency": "Сетевой RTT",
+        "jitterBuffer": "Джиттер-буфер",
         "fps": "Частота кадров",
         "duration": "Время"
       },

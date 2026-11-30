@@ -15,7 +15,7 @@ namespace RemotePlay.Services.Streaming.Pipeline
     /// 设计目标：
     /// 1. 完全异步（不阻塞上游 Pipeline）
     /// 2. 优先级队列（IDR 关键帧优先发送）
-    /// 3. 背压保护（队列满时丢弃旧帧）
+    /// 3. 背压保护（队列满时拒绝写入并 wait-for-IDR，禁止 GOP 中段静默丢帧）
     /// 4. 性能监控
     /// </summary>
     public sealed class OutputPipeline : IDisposable
@@ -38,16 +38,18 @@ namespace RemotePlay.Services.Streaming.Pipeline
         public OutputPipeline(
             ILogger<OutputPipeline> logger,
             IAVReceiver receiver,
-            int videoQueueCapacity = 256,
-            int audioQueueCapacity = 512)
+            int videoQueueCapacity = 12,
+            int audioQueueCapacity = 24)
         {
             _logger = logger;
             _receiver = receiver;
 
-            // 视频队列 - 使用 DropOldest 策略保证最新帧优先
+            // 视频队列：DropWrite（满则拒绝写入），禁止 DropOldest。
+            // DropOldest 会在 GOP 中段静默丢掉参考帧，后续 P 帧仍送出，Chrome 硬件解码器极易卡死
+            // （有流量、音频正常、framesDecoded 不动），只能重建 WebRTC 才能恢复。
             _videoChannel = Channel.CreateBounded<ProcessedFrame>(new BoundedChannelOptions(videoQueueCapacity)
             {
-                FullMode = BoundedChannelFullMode.DropOldest,
+                FullMode = BoundedChannelFullMode.DropWrite,
                 SingleReader = true,
                 SingleWriter = false
             });
@@ -68,17 +70,59 @@ namespace RemotePlay.Services.Streaming.Pipeline
         #region Public API
 
         /// <summary>
-        /// 推送视频帧（非阻塞）
+        /// 推送视频帧（非阻塞）。
+        /// 队列满时清空并进入 wait-for-IDR，绝不在 GOP 中段丢帧后继续送 P 帧。
         /// </summary>
         public bool TryPushVideoFrame(ProcessedFrame frame)
         {
-            bool success = _videoChannel.Writer.TryWrite(frame);
-            if (!success)
+            if (frame.IsKeyFrame)
             {
-                Interlocked.Increment(ref _videoFramesDropped);
-                _logger.LogWarning("⚠️ Output video queue full, dropping frame={Frame}", frame.FrameIndex);
+                DrainVideoQueue();
             }
-            return success;
+
+            if (_videoChannel.Writer.TryWrite(frame))
+            {
+                return true;
+            }
+
+            // 队列仍满：丢掉积压的断链帧，等下一关键帧，避免 Chrome 解码器楔死
+            int drained = DrainVideoQueue();
+            Interlocked.Increment(ref _videoFramesDropped);
+            try
+            {
+                _receiver?.EnterWaitForIdr();
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "EnterWaitForIdr after output video overflow failed");
+            }
+
+            _logger.LogWarning(
+                "⚠️ Output video queue full, drop frame={Frame} key={Key}, drained={Drained}, waiting for IDR",
+                frame.FrameIndex, frame.IsKeyFrame, drained);
+
+            if (frame.IsKeyFrame && _videoChannel.Writer.TryWrite(frame))
+            {
+                return true;
+            }
+
+            return false;
+        }
+
+        private int DrainVideoQueue()
+        {
+            int cleared = 0;
+            while (_videoChannel.Reader.TryRead(out _))
+            {
+                cleared++;
+            }
+
+            if (cleared > 0)
+            {
+                Interlocked.Add(ref _videoFramesDropped, cleared);
+            }
+
+            return cleared;
         }
 
         /// <summary>

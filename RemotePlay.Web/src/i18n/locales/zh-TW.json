@@ -606,7 +606,8 @@
         "upload": "上行速率",
         "videoBitrate": "視訊位元率",
         "resolution": "解析度",
-        "latency": "延迟",
+        "latency": "網絡延遲",
+        "jitterBuffer": "畫面緩衝",
         "fps": "幀率",
         "duration": "時長"
       },

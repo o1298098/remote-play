@@ -82,23 +82,26 @@ namespace RemotePlay.Services.Streaming.Pipeline
                 loggerFactory.CreateLogger<VideoPipeline>(),
                 CreateVideoPipelineInput(ingestOutput),
                 loggerFactory,
-                outputCapacity: 512,
-                enableReorder: true,        
+                // 吸收编码/发送突发；过小会频繁满队→等 IDR→卡顿，过大会堆延迟
+                outputCapacity: 24,
+                enableReorder: true,
                 reorderWindowSize: 256,
-                // 队首缺包时整条流都会被卡住，超时过长会把每次丢包放大成可见卡顿
-                reorderTimeoutMs: 30);
+                // 队首缺包时整条流都会被卡住；通用默认偏低延迟，局域网/广域网都可接受
+                reorderTimeoutMs: 12);
 
             _audioPipeline = new AudioPipeline(
                 loggerFactory.CreateLogger<AudioPipeline>(),
                 CreateAudioPipelineInput(ingestOutput),
                 loggerFactory,
-                outputCapacity: 512);
+                // 音频帧约 10ms，过深会通过浏览器 A/V 同步拖慢视频
+                outputCapacity: 24);
 
             _outputPipeline = new OutputPipeline(
                 loggerFactory.CreateLogger<OutputPipeline>(),
                 receiver,
-                videoQueueCapacity: 256,
-                audioQueueCapacity: 512);
+                // ~200ms@60fps 突发余量；满时 DropOldest，避免动辄等 IDR
+                videoQueueCapacity: 12,
+                audioQueueCapacity: 24);
 
             // 启动统一的包路由任务
             _packetRouterTask = Task.Run(RoutePacketsFromIngest, _routerCts.Token);

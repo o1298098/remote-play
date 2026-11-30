@@ -94,7 +94,8 @@ namespace RemotePlay.Hubs
                     return;
                 }
 
-                await stream.RequestKeyframeAsync();
+                // 浏览器主动要关键帧时（卡顿/解码停滞）同步停发断链 P 帧，否则 IDR 到之前仍会楔死 Chrome 解码器
+                await stream.RequestKeyframeAsync(holdForIdr: true);
 
                 _logger.LogDebug("🎯 SignalR keyframe request succeeded: SessionId={SessionId}, StreamingSessionId={StreamingSessionId}, ConnectionId={ConnectionId}",
                     sessionId, session.StreamingSessionId, Context.ConnectionId);

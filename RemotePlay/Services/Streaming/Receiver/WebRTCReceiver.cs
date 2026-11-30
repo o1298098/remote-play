@@ -13,6 +13,7 @@ using Concentus;
 using Concentus.Enums;
 using Concentus.Structs;
 using RemotePlay.Services.Statistics;
+using RemotePlay.Services.Streaming.Receiver.Rtp;
 using RemotePlay.Services.Streaming.Receiver.Video;
 
 namespace RemotePlay.Services.Streaming.Receiver
@@ -163,6 +164,7 @@ namespace RemotePlay.Services.Streaming.Receiver
                     _videoTrack != null, _peerConnection != null);
                     InitializeVideoPipeline();
                 _logger.LogInformation("🔍 Video pipeline initialization done: _videoPipeline={Pipeline}", _videoPipeline != null);
+                    ApplyZeroPlayoutDelayHints();
                     
                     // ✅ 启动连接保活机制
                     StartKeepalive();
@@ -463,13 +465,26 @@ namespace RemotePlay.Services.Streaming.Receiver
             // 同时提供 H.264 和 HEVC，让浏览器选择
             // Chrome 136+ 会选择 HEVC，旧版本浏览器会选择 H.264
             var videoFormats = BuildVideoFormats(h264Format, hevcFormat);
-            
+
+            // playout-delay=0/0：让 Chrome 走低延迟渲染，否则默认 max≈10s，画面缓冲会随时间涨到数百毫秒
+            var videoHeaderExtensions = new Dictionary<int, RTPHeaderExtension>
+            {
+                { 1, new AbsSendTimeExtension(1) },
+                { 2, new PlayoutDelayExtension(2) },
+            };
+            var audioHeaderExtensions = new Dictionary<int, RTPHeaderExtension>
+            {
+                { 1, new AbsSendTimeExtension(1) },
+                { 2, new PlayoutDelayExtension(2) },
+            };
             
             _videoTrack = new MediaStreamTrack(
                 SDPMediaTypesEnum.video,
                 false,
                 videoFormats,
-                MediaStreamStatusEnum.SendOnly
+                MediaStreamStatusEnum.SendOnly,
+                ssrcAttributes: null,
+                headerExtensions: videoHeaderExtensions
             );
             
             // ✅ 优化：优先使用 Opus，获得最高音质（48kHz，高质量编码）
@@ -501,13 +516,16 @@ namespace RemotePlay.Services.Streaming.Receiver
                     opusFormat,
                     //pcmuFormat 
                  },
-                MediaStreamStatusEnum.SendRecv
+                MediaStreamStatusEnum.SendRecv,
+                ssrcAttributes: null,
+                headerExtensions: audioHeaderExtensions
             );
             
             
             // ✅ 添加视频和音频轨道
             _peerConnection?.addTrack(_videoTrack);
             _peerConnection?.addTrack(_audioTrack);
+            ApplyZeroPlayoutDelayHints();
             
             // ✅ 延迟初始化 VideoPipeline：将在连接建立后，SDP协商完成时初始化（确保 payload types 正确）
             // 在 onconnectionstatechange 中初始化（连接建立后）
@@ -529,7 +547,33 @@ namespace RemotePlay.Services.Streaming.Receiver
                 DetectSelectedAudioCodec();
             }
 
+            ApplyZeroPlayoutDelayHints();
             InitializeVideoPipeline();
+        }
+
+        /// <summary>
+        /// 持续告知接收端 playout-delay=0/0，避免 Chrome 使用默认大缓冲并随时间抬高延迟。
+        /// </summary>
+        private void ApplyZeroPlayoutDelayHints()
+        {
+            if (_peerConnection == null)
+            {
+                return;
+            }
+
+            try
+            {
+                // 0/40ms：保留低延迟，同时避免 Chrome 在 jitterBufferTarget=0 时频繁欠载卡死
+                var hint = PlayoutDelayExtension.PlayoutDelay.LowLatency;
+                _peerConnection.VideoStream?.SetRtpHeaderExtensionValue(
+                    PlayoutDelayExtension.RTP_HEADER_EXTENSION_URI, hint);
+                _peerConnection.AudioStream?.SetRtpHeaderExtensionValue(
+                    PlayoutDelayExtension.RTP_HEADER_EXTENSION_URI, hint);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "Failed to apply playout-delay=0 RTP header extension");
+            }
         }
         
         private void InitializeVideoPipeline()

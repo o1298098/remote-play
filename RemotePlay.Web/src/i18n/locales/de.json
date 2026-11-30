@@ -586,7 +586,8 @@
         "upload": "Upload-Rate",
         "videoBitrate": "Video-Bitrate",
         "resolution": "Auflösung",
-        "latency": "Latenz",
+        "latency": "Netzwerk-RTT",
+        "jitterBuffer": "Jitter-Puffer",
         "fps": "Bildrate",
         "duration": "Dauer"
       },

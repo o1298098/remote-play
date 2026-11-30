@@ -960,10 +960,10 @@
                                             const currentTime = video.currentTime;
                                             const bufferAhead = bufferedEnd - currentTime;
                                             
-                                            // 如果缓冲超过50ms，立即跳转
-                                            if (bufferAhead > 0.05 && currentTime > 0.01) {
+                                            // 如果缓冲超过30ms，立即跳转
+                                            if (bufferAhead > 0.03 && currentTime > 0.01) {
                                                 try {
-                                                    video.currentTime = bufferedEnd - 0.01;
+                                                    video.currentTime = bufferedEnd - 0.005;
                                                 } catch (e) {
                                                     // 忽略错误
                                                 }
@@ -978,8 +978,9 @@
                                 
                                 // 2. 监控缓冲并主动减少延迟（零缓冲策略）
                                 let lastBufferCheck = 0;
-                                const bufferCheckInterval = 50; // 每50ms检查一次（更频繁）
-                                const maxBufferTime = 0.05; // 最大允许缓冲时间：50ms（接近零缓冲）
+                                const bufferCheckInterval = 33;
+                                const maxBufferTime = 0.03; // 最大允许缓冲：30ms
+                                const keepBufferTime = 0.005; // 追帧后保留 5ms
                                 
                                 const checkBufferAndOptimize = () => {
                                     if (video.buffered && video.buffered.length > 0) {
@@ -987,15 +988,13 @@
                                         const currentTime = video.currentTime;
                                         const bufferAhead = bufferedEnd - currentTime;
                                         
-                                        // ✅ 零缓冲策略：如果缓冲超过50ms，立即跳转以减少延迟
                                         if (bufferAhead > maxBufferTime && currentTime > 0.01) {
-                                            // 跳转到缓冲末尾，只保留最小缓冲（10ms）
-                                            const targetTime = bufferedEnd - 0.01; // 只保留10ms缓冲
+                                            const targetTime = bufferedEnd - keepBufferTime;
                                             if (targetTime > currentTime && targetTime < bufferedEnd) {
                                                 try {
                                                     video.currentTime = targetTime;
-                                                    if (lastBufferCheck % 20 === 0) {
-                                                        log(`⚡ 零缓冲优化: ${(bufferAhead * 1000).toFixed(0)}ms -> 10ms`, 'info');
+                                                    if (lastBufferCheck % 30 === 0) {
+                                                        log(`⚡ 零缓冲优化: ${(bufferAhead * 1000).toFixed(0)}ms -> ${(keepBufferTime * 1000).toFixed(0)}ms`, 'info');
                                                     }
                                                 } catch (e) {
                                                     // 忽略跳转错误（可能因为缓冲太小）
@@ -1937,7 +1936,7 @@
                         !line.trim().startsWith('a=rtcp:') && 
                         line.trim().length > 2) {
                         if (!sdp.includes('a=minBufferedPlaybackTime')) {
-                            optimizedLines.push('a=minBufferedPlaybackTime:0');
+                            optimizedLines.push('a=minBufferedPlaybackTime:0.04');
                         }
                         audioOptimized = true;
                     }

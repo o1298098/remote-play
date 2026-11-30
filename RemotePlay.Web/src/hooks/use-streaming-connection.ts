@@ -21,7 +21,14 @@ import {
   resetDualSenseMotion,
 } from '@/service/dualsense-hid.service'
 import { apiRequest } from '@/service/api-client'
-import { optimizeSdpForLowLatency, optimizeVideoForLowLatency } from '@/utils/webrtc-optimization'
+import {
+  catchUpVideoLatency,
+  optimizeSdpForLowLatency,
+  optimizeVideoForLowLatency,
+} from '@/utils/webrtc-optimization'
+import { isChromiumLike, isSafariLike } from '@/utils/browser'
+import { createRemoteAudioController, type RemoteAudioController } from '@/utils/remote-audio'
+import { waitForMediaStreamFrame } from '@/utils/wait-for-video-frame'
 import { createKeyboardHandler } from '@/utils/keyboard-mapping'
 import { GamepadButton, PS5_BUTTON_MAP, type GamepadInputEvent } from '@/service/gamepad.service'
 import { AXIS_DEADZONE, MAX_HEARTBEAT_INTERVAL_MS, SEND_INTERVAL_MS, TRIGGER_DEADZONE } from './use-streaming-connection/constants'
@@ -39,9 +46,12 @@ interface ConnectOptions {
 // Chrome 在 macOS 上的 H265 硬件解码器偶尔会卡死：帧一直在收到，解码帧数却不再增长，
 // 关键帧也救不回来，只有换一个新连接（新解码器）才能恢复。
 // 只在"收到的帧在增加、解码帧数完全不动"持续一段时间时才重建，网络中断或主机暂停不算
-const WEBRTC_REBUILD_STALL_MS = 6000
-const WEBRTC_REBUILD_MIN_FRAMES_RECEIVED = 120
-const WEBRTC_REBUILD_COOLDOWN_MS = 30000
+/** 有流量但无新解码帧：先要关键帧（软恢复） */
+const DECODER_KEYFRAME_STALL_MS = 1500
+/** 软恢复多次仍无效再重建（给 wait-IDR + reset 留足时间） */
+const WEBRTC_REBUILD_STALL_MS = 10000
+const WEBRTC_REBUILD_MIN_BYTES_RECEIVED = 80_000 // ~0.6Mbps * 1s，证明码流还在
+const WEBRTC_REBUILD_COOLDOWN_MS = 45000
 /** PS5 从待机唤醒到可发现就绪可能较慢，给足等待时间 */
 const DEVICE_READY_TIMEOUT_MS = 90000
 const DEVICE_READY_CHECK_INTERVAL_MS = 1000
@@ -51,6 +61,7 @@ interface InboundVideoStatsLike {
   kind?: string
   framesDecoded?: number
   framesReceived?: number
+  bytesReceived?: number
 }
 
 function retirePeerConnection(pc: RTCPeerConnection | null, webrtcSessionId: string | null) {
@@ -96,6 +107,8 @@ export interface StreamingMonitorStats {
   videoBitrateKbps: number | null
   resolution: { width: number; height: number } | null
   latencyMs: number | null
+  /** 浏览器 jitter buffer 平均延迟（更接近画面滞后） */
+  jitterBufferMs: number | null
   fps: number | null
   streamingDurationMs: number | null
   frameCountHistory: FrameCountDataPoint[]
@@ -114,6 +127,12 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
 
   const peerConnectionRef = useRef<RTCPeerConnection | null>(null)
   const videoOptimizeCleanupRef = useRef<(() => void) | null>(null)
+  const remoteAudioControllerRef = useRef<RemoteAudioController | null>(null)
+  const videoOnlyStreamRef = useRef<MediaStream | null>(null)
+  const audioOnlyStreamRef = useRef<MediaStream | null>(null)
+  /** 重建中：保留旧画面，等新流首帧再切换，避免黑屏一闪 */
+  const seamlessRebuildRef = useRef(false)
+  const pendingVideoSwapRef = useRef<Promise<void> | null>(null)
   const keyboardCleanupRef = useRef<(() => void) | null>(null)
   const gamepadEnabledRef = useRef<boolean>(false)
   const isConnectedRef = useRef<boolean>(false)
@@ -172,6 +191,8 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
     bytesSent: number
     videoBytesReceived: number
     framesDecoded: number | null
+    jitterBufferDelay: number | null
+    jitterBufferEmittedCount: number | null
   } | null>(null)
   const frameCountHistoryRef = useRef<FrameCountDataPoint[]>([])
   const streamingStartTimeRef = useRef<number | null>(null)
@@ -181,11 +202,20 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
   const keyframeMonitorIntervalRef = useRef<number | null>(null)
   const lastVideoActivityRef = useRef<number>(0)
   const lastDecodedFrameCountRef = useRef<number | null>(null)
-  // 解码器卡死检测：解码帧数最后一次增长的时间，以及当时已收到的帧数
-  const decoderWatchRef = useRef<{ decoded: number; received: number; decodedAt: number } | null>(null)
+  // 解码器卡死检测：解码不动但码流仍在涨 = Chrome 常见“有流量无画面”
+  const decoderWatchRef = useRef<{
+    decoded: number
+    received: number
+    bytes: number
+    decodedAt: number
+    lastKeyframeAt: number
+  } | null>(null)
   const rebuildInFlightRef = useRef(false)
   const lastRebuildAtRef = useRef(0)
   const rebuildWebRtcRef = useRef<((reason: string) => void) | null>(null)
+  const forceResetReorderQueueRef = useRef<((options?: { silent?: boolean }) => Promise<boolean>) | null>(
+    null
+  )
   const lastPlaybackPositionRef = useRef<number | null>(null)
   const lastKeyframeRequestRef = useRef<number>(0)
   const pendingKeyframeRequestRef = useRef<boolean>(false)
@@ -318,84 +348,99 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
     return ok
   }, [requestKeyframe, t, toast])
 
-  // 强制重置 ReorderQueue（用户主动触发，解决画面冻结）
-  const forceResetReorderQueue = useCallback(async () => {
+  // 强制重置 ReorderQueue（用户手动或自动软恢复）
+  const forceResetReorderQueue = useCallback(async (options?: { silent?: boolean }) => {
+    const silent = options?.silent === true
     const sessionId = webrtcSessionIdRef.current || webrtcSessionId
     if (!sessionId) {
       console.warn('⚠️ 无法重置队列，缺少 SessionId')
-      try {
-        toast({
-          title: '无法重置队列',
-          description: '当前会话不可用',
-          variant: 'destructive',
-          duration: 2000,
-        })
-      } catch {
-        // ignore toast failure
-      }
-      return false
-    }
-
-    if (!isStreamBoundRef.current) {
-      console.warn('⚠️ 无法重置队列，会话尚未绑定远程流')
-      try {
-        toast({
-          title: '无法重置队列',
-          description: '会话尚未绑定远程流',
-          variant: 'destructive',
-          duration: 2000,
-        })
-      } catch {
-        // ignore toast failure
-      }
-      return false
-    }
-
-    console.warn('🔄 用户手动触发重置 ReorderQueue', { sessionId })
-
-    try {
-      const success = await streamingHubService.forceResetReorderQueue(sessionId)
-      if (success) {
-        console.log('✅ 重置队列成功')
+      if (!silent) {
         try {
           toast({
-            title: '已重置视频队列',
-            description: '正在请求关键帧恢复画面...',
-            duration: 2000,
-          })
-        } catch {
-          // ignore toast failure
-        }
-        return true
-      } else {
-        console.warn('⚠️ 重置队列未成功')
-        try {
-          toast({
-            title: '重置队列失败',
-            description: '请稍后重试',
+            title: '无法重置队列',
+            description: '当前会话不可用',
             variant: 'destructive',
             duration: 2000,
           })
         } catch {
           // ignore toast failure
         }
+      }
+      return false
+    }
+
+    if (!isStreamBoundRef.current) {
+      console.warn('⚠️ 无法重置队列，会话尚未绑定远程流')
+      if (!silent) {
+        try {
+          toast({
+            title: '无法重置队列',
+            description: '会话尚未绑定远程流',
+            variant: 'destructive',
+            duration: 2000,
+          })
+        } catch {
+          // ignore toast failure
+        }
+      }
+      return false
+    }
+
+    console.warn(silent ? '🔄 自动软恢复：重置 ReorderQueue + 等待 IDR' : '🔄 用户手动触发重置 ReorderQueue', {
+      sessionId,
+    })
+
+    try {
+      const success = await streamingHubService.forceResetReorderQueue(sessionId)
+      if (success) {
+        console.log('✅ 重置队列成功')
+        if (!silent) {
+          try {
+            toast({
+              title: '已重置视频队列',
+              description: '正在请求关键帧恢复画面...',
+              duration: 2000,
+            })
+          } catch {
+            // ignore toast failure
+          }
+        }
+        return true
+      } else {
+        console.warn('⚠️ 重置队列未成功')
+        if (!silent) {
+          try {
+            toast({
+              title: '重置队列失败',
+              description: '请稍后重试',
+              variant: 'destructive',
+              duration: 2000,
+            })
+          } catch {
+            // ignore toast failure
+          }
+        }
         return false
       }
     } catch (error) {
       console.error('❌ 重置队列异常:', error)
-      try {
-        toast({
-          title: '重置队列失败',
-          description: '发生异常，请稍后重试',
-          variant: 'destructive',
-          duration: 2000,
-        })
-      } catch {
-        // ignore toast failure
+      if (!silent) {
+        try {
+          toast({
+            title: '重置队列失败',
+            description: '发生异常，请稍后重试',
+            variant: 'destructive',
+            duration: 2000,
+          })
+        } catch {
+          // ignore toast failure
+        }
       }
       return false
     }
   }, [webrtcSessionId, toast])
+
+  forceResetReorderQueueRef.current = forceResetReorderQueue
 
   const resolveWebrtcSessionId = useCallback(() => {
     if (webrtcSessionIdRef.current) {
@@ -534,15 +579,20 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
 
   const applyReceiverLatencyHints = useCallback((receiver: RTCRtpReceiver) => {
     const anyReceiver = receiver as any
-    const trackKind = receiver.track?.kind
-    const isAudioTrack = trackKind === 'audio'
-    const preferredDelay = isAudioTrack ? 0.12 : 0
+    // Chrome 把 target=0 执行得很“硬”，容易欠载→断链 P 帧→硬件解码器楔死。
+    // Safari 基本忽略这些提示。Chromium 用约 50ms 换稳定性，其它浏览器仍偏激进。
+    const chromium = isChromiumLike()
+    const preferredDelaySec = chromium ? 0.05 : 0
+    const preferredTargetMs = chromium ? 50 : 0
     try {
-      if (typeof anyReceiver?.playoutDelayHint === 'number') {
-        anyReceiver.playoutDelayHint = preferredDelay
+      if ('playoutDelayHint' in anyReceiver) {
+        anyReceiver.playoutDelayHint = preferredDelaySec
       }
-      if (typeof anyReceiver?.jitterBufferDelayHint === 'number') {
-        anyReceiver.jitterBufferDelayHint = preferredDelay
+      if ('jitterBufferTarget' in anyReceiver) {
+        anyReceiver.jitterBufferTarget = preferredTargetMs
+      }
+      if ('jitterBufferDelayHint' in anyReceiver) {
+        anyReceiver.jitterBufferDelayHint = preferredDelaySec
       }
     } catch (error) {
       console.warn('⚠️ 设置接收器延迟提示失败:', error)
@@ -590,7 +640,13 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
       let frameWidth: number | null = null
       let frameHeight: number | null = null
       let latencyMs: number | null = null
+      let jitterBufferMs: number | null = null
       let framesDecoded: number | null = null
+      let jitterBufferDelay: number | null = null
+      let jitterBufferEmittedCount: number | null = null
+
+      // 浏览器可能在运行中重置 hint，统计刷新时再压一次低延迟目标
+      reinforceLatencyHints(peerConnection)
 
       statsReport.forEach((report) => {
         const anyReport = report as any
@@ -610,6 +666,12 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
             // 获取解码的帧数（用于计算帧率）
             if (typeof anyReport.framesDecoded === 'number') {
               framesDecoded = anyReport.framesDecoded
+            }
+            if (typeof anyReport.jitterBufferDelay === 'number') {
+              jitterBufferDelay = anyReport.jitterBufferDelay
+            }
+            if (typeof anyReport.jitterBufferEmittedCount === 'number') {
+              jitterBufferEmittedCount = anyReport.jitterBufferEmittedCount
             }
           }
         }
@@ -663,6 +725,27 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
         streamingDurationMs = Date.now() - streamingStartTimeRef.current
       }
 
+      // 用采样区间增量估算“当前”画面缓冲；累计平均值会被早期高延迟拖住，看起来会慢慢涨到 300ms
+      if (
+        previous &&
+        jitterBufferDelay !== null &&
+        jitterBufferEmittedCount !== null &&
+        previous.jitterBufferDelay !== null &&
+        previous.jitterBufferEmittedCount !== null
+      ) {
+        const delayDiff = jitterBufferDelay - previous.jitterBufferDelay
+        const emittedDiff = jitterBufferEmittedCount - previous.jitterBufferEmittedCount
+        if (emittedDiff > 0 && delayDiff >= 0) {
+          jitterBufferMs = (delayDiff / emittedDiff) * 1000
+        }
+      } else if (
+        jitterBufferDelay !== null &&
+        jitterBufferEmittedCount !== null &&
+        jitterBufferEmittedCount > 0
+      ) {
+        jitterBufferMs = (jitterBufferDelay / jitterBufferEmittedCount) * 1000
+      }
+
       if (!previous) {
         previousStatsRef.current = {
           timestamp: now,
@@ -670,6 +753,8 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
           bytesSent: totalOutboundBytes,
           videoBytesReceived: videoInboundBytes,
           framesDecoded: framesDecoded ?? null,
+          jitterBufferDelay,
+          jitterBufferEmittedCount,
         }
 
         setConnectionStats((prev) => ({
@@ -681,6 +766,7 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
               ? { width: frameWidth, height: frameHeight }
               : prev?.resolution ?? null,
           latencyMs: latencyMs ?? prev?.latencyMs ?? null,
+          jitterBufferMs: jitterBufferMs ?? prev?.jitterBufferMs ?? null,
           fps: fps ?? prev?.fps ?? null,
           streamingDurationMs: streamingDurationMs,
           frameCountHistory: [...frameCountHistoryRef.current],
@@ -708,6 +794,8 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
         bytesSent: totalOutboundBytes,
         videoBytesReceived: videoInboundBytes,
         framesDecoded: framesDecoded ?? previous.framesDecoded ?? 0,
+        jitterBufferDelay,
+        jitterBufferEmittedCount,
       }
 
       setConnectionStats((prev) => ({
@@ -719,14 +807,17 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
             ? { width: frameWidth, height: frameHeight }
             : prev?.resolution ?? null,
         latencyMs: latencyMs ?? prev?.latencyMs ?? null,
+        jitterBufferMs: jitterBufferMs ?? prev?.jitterBufferMs ?? null,
         fps: fps ?? prev?.fps ?? null,
         streamingDurationMs: streamingDurationMs,
         frameCountHistory: [...frameCountHistoryRef.current],
       }))
+
+      catchUpVideoLatency(videoRef.current, jitterBufferMs)
     } catch (error) {
       console.warn('获取 WebRTC 统计信息失败:', error)
     }
-  }, [])
+  }, [reinforceLatencyHints, videoRef])
 
   const prepareDevice = useCallback(async (): Promise<boolean> => {
     if (!hostId) {
@@ -1140,6 +1231,13 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
       videoOptimizeCleanupRef.current = null
     }
 
+    if (remoteAudioControllerRef.current) {
+      remoteAudioControllerRef.current.dispose()
+      remoteAudioControllerRef.current = null
+    }
+    videoOnlyStreamRef.current = null
+    audioOnlyStreamRef.current = null
+
     if (keyframeMonitorIntervalRef.current !== null) {
       window.clearInterval(keyframeMonitorIntervalRef.current)
       keyframeMonitorIntervalRef.current = null
@@ -1253,6 +1351,12 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
       setConnectionState(t('streaming.connection.state.connecting'))
     }
 
+    // Safari：必须在任何 await 之前同步触发 audio.play()，否则后续独立音轨会被自动播放策略静音
+    if (!remoteAudioControllerRef.current) {
+      remoteAudioControllerRef.current = createRemoteAudioController()
+    }
+    void remoteAudioControllerRef.current.unlock()
+
     // 重建模式：保留 PS5 会话和旧连接，新连接绑定到串流后再关闭旧连接
     const previousPeerConnection = isRebuild ? peerConnectionRef.current : null
     const previousWebrtcSessionId = isRebuild ? webrtcSessionIdRef.current : null
@@ -1260,6 +1364,9 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
       isStreamBoundRef.current = false
       hasVideoTrackRef.current = false
       initialKeyframeRequestedRef.current = false
+      // 无缝重建：先别清掉旧 srcObject，等新流有帧再切换
+      seamlessRebuildRef.current = true
+      pendingVideoSwapRef.current = null
     }
 
     try {
@@ -1506,7 +1613,12 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
       reinforceLatencyHints(peerConnection)
 
       const receivedTracks: { video?: MediaStreamTrack; audio?: MediaStreamTrack } = {}
-      let mediaStream: MediaStream | null = null
+      const safariLike = isSafariLike()
+
+      if (!remoteAudioControllerRef.current) {
+        remoteAudioControllerRef.current = createRemoteAudioController()
+        void remoteAudioControllerRef.current.unlock()
+      }
 
       peerConnection.ontrack = (event) => {
         console.log('📺 收到媒体轨道:', event.track.kind, event.streams)
@@ -1517,14 +1629,60 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
           readyState: event.track.readyState,
           streamsCount: event.streams?.length || 0,
           receiver: event.receiver,
+          safariLike,
         })
 
         applyReceiverLatencyHints(event.receiver)
         reinforceLatencyHints(peerConnection)
 
+        // Safari 自动播放策略对独立 <audio> 很严；Safari 走 video 内嵌音频保底有声。
+        // 其他浏览器：video 仅视频轨 + 独立 audio，打断 A/V 同步延迟。
+        const useInlineAudioOnVideo = safariLike
+
         if (event.track.kind === 'video') {
           receivedTracks.video = event.track
           hasVideoTrackRef.current = true
+
+          // 始终用“仅含当前 live 轨”的新 MediaStream，避免重建后旧 ended 轨占着第一条导致黑屏
+          const freshVideoStream = new MediaStream([event.track])
+          if (useInlineAudioOnVideo && audioOnlyStreamRef.current) {
+            audioOnlyStreamRef.current.getAudioTracks().forEach((audioTrack) => {
+              if (audioTrack.readyState === 'live') {
+                freshVideoStream.addTrack(audioTrack)
+              }
+            })
+          }
+
+          const applyFreshVideoStream = () => {
+            videoOnlyStreamRef.current = freshVideoStream
+            const video = videoRef.current
+            if (!video) return
+            if (video.srcObject !== freshVideoStream) {
+              video.srcObject = freshVideoStream
+            }
+            video.muted = !useInlineAudioOnVideo
+            if (useInlineAudioOnVideo) {
+              video.volume = 1
+            }
+            void video.play().catch(() => undefined)
+          }
+
+          if (seamlessRebuildRef.current && videoRef.current?.srcObject) {
+            // 重建：旧画面继续显示，等新流首帧就绪再切，避免黑屏一闪
+            const swapPromise = waitForMediaStreamFrame(freshVideoStream, { timeoutMs: 4500 }).then((ok) => {
+              applyFreshVideoStream()
+              seamlessRebuildRef.current = false
+              if (ok) {
+                console.log('✅ 无缝重建：新视频首帧已就绪，已切换画面')
+              } else {
+                console.warn('⚠️ 等待新视频首帧超时，仍切换到新流')
+              }
+            })
+            pendingVideoSwapRef.current = swapPromise
+          } else {
+            applyFreshVideoStream()
+          }
+
           if (isStreamBoundRef.current) {
             if (!initialKeyframeRequestedRef.current) {
               if (requestKeyframe('initial-video-track')) {
@@ -1538,26 +1696,46 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
           }
         } else if (event.track.kind === 'audio') {
           receivedTracks.audio = event.track
-        }
+          // 音频同样使用全新流，避免挂着旧 ended 轨
+          audioOnlyStreamRef.current = new MediaStream([event.track])
 
-        if (!mediaStream) {
-          mediaStream = new MediaStream()
-          console.log('🎬 创建新的媒体流')
-        }
-
-        if (event.track && !mediaStream.getTracks().find((t) => t.id === event.track.id)) {
-          mediaStream.addTrack(event.track)
-          console.log(`✅ 已添加 ${event.track.kind} 轨道到流，当前轨道数: ${mediaStream.getTracks().length}`)
+          if (useInlineAudioOnVideo) {
+            if (videoOnlyStreamRef.current) {
+              // 去掉旧音频轨后并入新轨
+              videoOnlyStreamRef.current.getAudioTracks().forEach((old) => {
+                videoOnlyStreamRef.current!.removeTrack(old)
+              })
+              videoOnlyStreamRef.current.addTrack(event.track)
+              const video = videoRef.current
+              if (video) {
+                video.srcObject = videoOnlyStreamRef.current
+                video.muted = false
+                video.volume = 1
+                void video.play().catch((error) => {
+                  console.warn('⚠️ Safari 刷新音轨后播放失败:', error)
+                })
+              }
+            }
+            console.log('🎵 Safari：音频并入 video 流，确保可播放')
+          } else {
+            remoteAudioControllerRef.current?.attachStream(audioOnlyStreamRef.current)
+            console.log('🎵 音频已绑定到独立 Audio 元素（与视频解耦）')
+          }
         }
 
         const setupVideoStream = () => {
-          if (videoRef.current) {
+          // 无缝重建等待首帧期间：不要用尚未切换的流覆盖当前画面
+          if (seamlessRebuildRef.current && pendingVideoSwapRef.current) {
+            return !!videoRef.current?.srcObject
+          }
+          const mediaStream = videoOnlyStreamRef.current
+          if (videoRef.current && mediaStream && mediaStream.getVideoTracks().length > 0) {
             const video = videoRef.current
 
             console.log('🎥 设置视频流:', {
               videoElement: video,
-              streamId: mediaStream?.id,
-              tracks: mediaStream?.getTracks().map((t) => ({
+              streamId: mediaStream.id,
+              tracks: mediaStream.getTracks().map((t) => ({
                 kind: t.kind,
                 id: t.id,
                 enabled: t.enabled,
@@ -1565,11 +1743,12 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
               })),
               hasVideo: !!receivedTracks.video,
               hasAudio: !!receivedTracks.audio,
+              useInlineAudioOnVideo,
             })
 
             if (video.srcObject !== mediaStream) {
               video.srcObject = mediaStream
-              console.log('✅ 视频源已设置')
+              console.log(useInlineAudioOnVideo ? '✅ 视频源已设置（含音频）' : '✅ 视频源已设置（无音频轨）')
             }
 
             return true
@@ -1578,26 +1757,26 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
         }
 
         const processVideoStream = (video: HTMLVideoElement) => {
-          if (!mediaStream) {
+          const mediaStream = videoOnlyStreamRef.current
+          if (!mediaStream || mediaStream.getVideoTracks().length === 0) {
             console.error('❌ 媒体流不存在')
             return
           }
 
-          const audioTracks = mediaStream.getAudioTracks()
           const videoTracks = mediaStream.getVideoTracks()
-          console.log('🎵 音频轨道:', audioTracks.length, audioTracks.map((t) => ({ id: t.id, enabled: t.enabled, readyState: t.readyState })))
+          const audioTracks = mediaStream.getAudioTracks()
           console.log('🎥 视频轨道:', videoTracks.length, videoTracks.map((t) => ({ id: t.id, enabled: t.enabled, readyState: t.readyState })))
+          console.log('🎵 流内音频轨道:', audioTracks.length)
 
-          audioTracks.forEach((track) => {
-            if (!track.enabled) {
-              track.enabled = true
-              console.log('✅ 已启用音频轨道:', track.id)
-            }
-          })
           videoTracks.forEach((track) => {
             if (!track.enabled) {
               track.enabled = true
               console.log('✅ 已启用视频轨道:', track.id)
+            }
+          })
+          audioTracks.forEach((track) => {
+            if (!track.enabled) {
+              track.enabled = true
             }
           })
 
@@ -1607,18 +1786,10 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
           video.style.visibility = 'visible'
           video.style.opacity = '1'
 
-          console.log('🎥 视频元素样式已设置:', {
-            display: video.style.display,
-            visibility: video.style.visibility,
-            opacity: video.style.opacity,
-            computedDisplay: window.getComputedStyle(video).display,
-            computedVisibility: window.getComputedStyle(video).visibility,
-            computedOpacity: window.getComputedStyle(video).opacity,
-          })
-
-          const originalVolume = video.volume
-          video.muted = true
-          video.volume = 0
+          // 非 Safari：视频静音，声音走独立 Audio。Safari：video 出声。
+          const shouldMuteVideo = !useInlineAudioOnVideo
+          video.muted = shouldMuteVideo
+          video.volume = shouldMuteVideo ? 0 : 1
           video.autoplay = true
           video.playsInline = true
 
@@ -1628,45 +1799,23 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
             playsInline: video.playsInline,
             paused: video.paused,
             readyState: video.readyState,
+            safariLike,
+            useInlineAudioOnVideo,
           })
-
-          let hasStartedPlaying = false
-          const handlePlaying = () => {
-            if (!hasStartedPlaying) {
-              hasStartedPlaying = true
-              console.log('✅ 视频开始播放，开始淡入音量')
-              const fadeDurationMs = 500
-              const targetVolume = originalVolume > 0 ? originalVolume : 1
-              const startTime = performance.now()
-              video.muted = false
-
-              const fadeIn = (timestamp: number) => {
-                const elapsed = timestamp - startTime
-                const progress = Math.min(1, elapsed / fadeDurationMs)
-                const volume = Math.max(0, Math.min(1, targetVolume * progress)) // 确保音量在 [0, 1] 范围内
-                video.volume = volume
-                if (progress < 1) {
-                  requestAnimationFrame(fadeIn)
-                } else {
-                  video.volume = Math.max(0, Math.min(1, targetVolume)) // 确保最终音量在 [0, 1] 范围内
-                  console.log('🔊 音量淡入完成，音频已启用')
-                }
-              }
-
-              requestAnimationFrame(fadeIn)
-            }
-          }
-          video.addEventListener('playing', handlePlaying, { once: true })
 
           const handleLoadedMetadata = () => {
             console.log('✅ 视频元数据已加载，开始播放')
-            if (!video.muted) {
+            if (shouldMuteVideo) {
               video.muted = true
             }
             video
               .play()
               .then(() => {
-                console.log('✅ 视频播放成功（静音模式）')
+                console.log(shouldMuteVideo ? '✅ 视频播放成功（静音，音频已解耦）' : '✅ 视频播放成功（Safari 内嵌音频）')
+                if (!shouldMuteVideo) {
+                  video.muted = false
+                  video.volume = 1
+                }
               })
               .catch((error) => {
                 console.error('❌ 视频播放失败:', error)
@@ -1687,7 +1836,14 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
             if (videoOptimizeCleanupRef.current) {
               videoOptimizeCleanupRef.current()
             }
-            videoOptimizeCleanupRef.current = optimizeVideoForLowLatency(video)
+            videoOptimizeCleanupRef.current = optimizeVideoForLowLatency(video, {
+              enablePlaybackRateCatchUp: safariLike,
+              muteVideo: !useInlineAudioOnVideo,
+            })
+            if (useInlineAudioOnVideo) {
+              video.muted = false
+              video.volume = 1
+            }
 
             video.playbackRate = 1.0
             video.defaultPlaybackRate = 1.0
@@ -1701,11 +1857,11 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
               }
             }
 
-            console.log('✅ 视频轨道已连接，已优化低延迟播放')
+            console.log('✅ 视频轨道已连接，已优化低延迟播放', { safariLike, useInlineAudioOnVideo })
           }
 
           if (event.track.kind === 'audio' && receivedTracks.audio) {
-            console.log('🎵 音频轨道已连接')
+            console.log(useInlineAudioOnVideo ? '🎵 音频轨道已并入 video' : '🎵 音频轨道已连接（独立播放）')
           }
 
           if (!video.dataset.listenersSetup) {
@@ -1800,27 +1956,24 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
             })
 
             video.addEventListener('waiting', () => {
+              // Chrome 在低 jitter buffer 时 waiting 很常见，不立刻当卡死要关键帧
               console.warn('⚠️ 视频等待缓冲')
-              setIsStalling(true)
               if (video.paused) {
                 console.log('🔄 视频暂停中，尝试恢复播放')
                 video.play().catch((err) => {
                   console.error('❌ 恢复播放失败:', err)
                 })
               }
-              requestKeyframe('video-waiting')
             })
 
             video.addEventListener('stalled', () => {
               console.warn('⚠️ 视频加载停滞')
-              setIsStalling(true)
               if (video.paused) {
                 console.log('🔄 视频停滞，尝试恢复播放')
                 video.play().catch((err) => {
                   console.error('❌ 恢复播放失败:', err)
                 })
               }
-              requestKeyframe('video-stalled')
             })
 
             video.addEventListener('playing', () => {
@@ -1849,24 +2002,27 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
           }
         }
 
-        if (setupVideoStream()) {
-          const video = videoRef.current!
-          processVideoStream(video)
-        } else {
-          console.warn('⚠️ 视频元素尚未渲染，等待渲染...')
-          let attempts = 0
-          const maxAttempts = 20
-          const checkInterval = setInterval(() => {
-            attempts++
-            if (setupVideoStream()) {
-              clearInterval(checkInterval)
-              const video = videoRef.current!
-              processVideoStream(video)
-            } else if (attempts >= maxAttempts) {
-              clearInterval(checkInterval)
-              console.error('❌ 等待视频元素超时')
-            }
-          }, 100)
+        // 仅在收到视频轨时绑定播放器；纯音频事件只处理独立 Audio 元素
+        if (event.track.kind === 'video') {
+          if (setupVideoStream()) {
+            const video = videoRef.current!
+            processVideoStream(video)
+          } else {
+            console.warn('⚠️ 视频元素尚未渲染，等待渲染...')
+            let attempts = 0
+            const maxAttempts = 20
+            const checkInterval = setInterval(() => {
+              attempts++
+              if (setupVideoStream()) {
+                clearInterval(checkInterval)
+                const video = videoRef.current!
+                processVideoStream(video)
+              } else if (attempts >= maxAttempts) {
+                clearInterval(checkInterval)
+                console.error('❌ 等待视频元素超时')
+              }
+            }, 100)
+          }
         }
       }
 
@@ -2499,11 +2655,16 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
       console.log('🔗 WebRTC 会话已绑定远程流')
 
       if (isRebuild) {
-        // 串流已切到新连接，再关闭旧连接（服务端发现串流仍被使用，不会停止 PS5 会话）
+        // 等新画面切上去后再关旧连接，避免旧轨 ended 时黑一下
+        if (pendingVideoSwapRef.current) {
+          await pendingVideoSwapRef.current
+          pendingVideoSwapRef.current = null
+        }
         retirePeerConnection(previousPeerConnection, previousWebrtcSessionId)
         lastDecodedFrameCountRef.current = null
         lastPlaybackPositionRef.current = null
         lastVideoActivityRef.current = Date.now()
+        seamlessRebuildRef.current = false
         console.log('✅ WebRTC 连接已重建（PS5 会话保持不变）')
         if (hasVideoTrackRef.current && !initialKeyframeRequestedRef.current) {
           if (requestKeyframe('post-rebuild-initial-video')) {
@@ -2712,7 +2873,7 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
     })
   }
 
-  // 用 WebRTC 统计判断解码器是否卡死（每秒由卡顿监控调用）
+  // 用 WebRTC 统计判断：码流仍在涨但 framesDecoded 不动 → 画面冻结（音视频分离时音频仍正常）
   const checkDecoderWedge = (pc: RTCPeerConnection) => {
     void pc
       .getStats()
@@ -2731,18 +2892,55 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
 
         const decoded = video.framesDecoded ?? 0
         const received = video.framesReceived ?? 0
+        const bytes = video.bytesReceived ?? 0
         const now = Date.now()
         const watch = decoderWatchRef.current
-        // 首次采样、解码有进展、或换了新连接（计数重新从 0 开始）时重设基准
-        if (!watch || decoded !== watch.decoded) {
-          decoderWatchRef.current = { decoded, received, decodedAt: now }
+
+        // 解码有进展：恢复健康
+        if (!watch || decoded > watch.decoded) {
+          decoderWatchRef.current = {
+            decoded,
+            received,
+            bytes,
+            decodedAt: now,
+            lastKeyframeAt: watch?.lastKeyframeAt ?? 0,
+          }
+          setIsStalling(false)
           return
         }
 
         const stalledMs = now - watch.decodedAt
-        const framesArrived = received - watch.received
-        if (stalledMs >= WEBRTC_REBUILD_STALL_MS && framesArrived >= WEBRTC_REBUILD_MIN_FRAMES_RECEIVED) {
-          rebuildWebRtcRef.current?.(`decoder-wedged ${Math.round(stalledMs / 1000)}s, ${framesArrived} frames received`)
+        const bytesArrived = Math.max(0, bytes - watch.bytes)
+        const framesArrived = Math.max(0, received - watch.received)
+        const trafficAlive = bytesArrived >= 20_000 || framesArrived >= 15
+
+        // 有流量、无新解码：软恢复 = 停发断链 P 帧 + 重置重排 + 要 IDR（单靠 keyframe 不够）
+        if (stalledMs >= DECODER_KEYFRAME_STALL_MS && trafficAlive) {
+          setIsStalling(true)
+          const videoEl = videoRef.current
+          if (videoEl?.paused) {
+            void videoEl.play().catch(() => undefined)
+          }
+          if (now - watch.lastKeyframeAt >= KEYFRAME_REQUEST_COOLDOWN_MS) {
+            decoderWatchRef.current = { ...watch, lastKeyframeAt: now }
+            console.warn('⚠️ 检测到有流量但无解码帧，执行软恢复（wait-IDR + reset）', {
+              stalledMs,
+              bytesArrived,
+              framesArrived,
+            })
+            void forceResetReorderQueueRef.current?.({ silent: true }).then((ok) => {
+              if (!ok) {
+                requestKeyframe('bytes-without-decode-fallback')
+              }
+            })
+          }
+        }
+
+        // 软恢复仍无效再重建 WebRTC
+        if (stalledMs >= WEBRTC_REBUILD_STALL_MS && bytesArrived >= WEBRTC_REBUILD_MIN_BYTES_RECEIVED) {
+          rebuildWebRtcRef.current?.(
+            `decoder-wedged ${Math.round(stalledMs / 1000)}s, +${bytesArrived}B without decode`
+          )
         }
       })
       .catch(() => undefined)
@@ -2762,7 +2960,8 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
       return
     }
 
-    const STALL_THRESHOLD_MS = 1500
+    // Chrome 零缓冲时短暂欠载很常见；阈值过低会误报卡顿并连环要关键帧/重建
+    const STALL_THRESHOLD_MS = isChromiumLike() ? 3000 : 2000
     const POSITION_EPSILON = 0.03
 
     lastVideoActivityRef.current = Date.now()
@@ -2805,7 +3004,34 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
 
       const now = Date.now()
       // 页面在后台时浏览器可能不渲染画面，不能据此判断卡顿或解码器卡死
-      if (video.paused || video.readyState < 2 || !video.srcObject || document.visibilityState !== 'visible') {
+      if (!video.srcObject || document.visibilityState !== 'visible') {
+        lastVideoActivityRef.current = now
+        decoderWatchRef.current = null
+        lastDecodedFrameCountRef.current = null
+        lastPlaybackPositionRef.current = null
+        setIsStalling(false)
+        return
+      }
+
+      // 重建切换画面期间不要误判卡顿
+      if (seamlessRebuildRef.current || rebuildInFlightRef.current) {
+        lastVideoActivityRef.current = now
+        setIsStalling(false)
+        return
+      }
+
+      // Chrome 解码器卡死后 video 偶发 paused；直播流仍用 stats 检测并尝试恢复
+      const isLiveStream = video.srcObject instanceof MediaStream
+      if (video.paused && isLiveStream) {
+        void video.play().catch(() => undefined)
+        const pc = peerConnectionRef.current
+        if (pc) {
+          checkDecoderWedge(pc)
+        }
+        return
+      }
+
+      if (video.paused || video.readyState < 2) {
         lastVideoActivityRef.current = now
         decoderWatchRef.current = null
         lastDecodedFrameCountRef.current = null
@@ -2827,7 +3053,8 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
           setIsStalling(false)
           return
         }
-      } else {
+      } else if (!(video.srcObject instanceof MediaStream)) {
+        // 仅非直播 MediaStream 才用 currentTime；Chrome 直播流 currentTime 常不动，会误报
         const currentPosition = video.currentTime
         if (
           lastPlaybackPositionRef.current === null ||
@@ -2838,6 +3065,9 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
           setIsStalling(false)
           return
         }
+      } else {
+        // 直播流：画面卡死检测交给 checkDecoderWedge（有流量无解码 → 要关键帧）
+        return
       }
 
       const inactivity = now - lastVideoActivityRef.current
@@ -2846,7 +3076,7 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
         return
       }
 
-      // 检测到卡顿：解码器多半在等关键帧（WebRTC 侧丢包且无重传），主动向主机请求
+      // 元素侧解码帧数停滞：先要关键帧软恢复
       setIsStalling(true)
       requestKeyframe('monitor-stall')
       void handleStreamHealthCheck('monitor-stall', { forceNeutral: true })

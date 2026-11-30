@@ -586,7 +586,8 @@
         "upload": "アップロード速度",
         "videoBitrate": "ビデオビットレート",
         "resolution": "解像度",
-        "latency": "レイテンシ",
+        "latency": "ネットワークRTT",
+        "jitterBuffer": "ジッターバッファ",
         "fps": "フレームレート",
         "duration": "時間"
       },

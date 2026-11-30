@@ -586,7 +586,8 @@
         "upload": "Débit de téléversement",
         "videoBitrate": "Débit vidéo",
         "resolution": "Résolution",
-        "latency": "Latence",
+        "latency": "RTT réseau",
+        "jitterBuffer": "Tampon jitter",
         "fps": "Fréquence d'images",
         "duration": "Durée"
       },
