@@ -101,8 +101,16 @@ export function StreamingStatsOverlay({ stats }: StreamingStatsOverlayProps) {
           <span>{formatLatency(t, stats?.jitterBufferMs ?? null)}</span>
         </div>
         <div className="flex items-center justify-between">
+          <span className="text-white/60">{t('streaming.monitor.labels.rtpJitter')}</span>
+          <span>{formatLatency(t, stats?.rtpJitterMs ?? null)}</span>
+        </div>
+        <div className="flex items-center justify-between">
           <span className="text-white/60">{t('streaming.monitor.labels.fps')}</span>
           <span>{formatFps(t, stats?.fps ?? null)}</span>
+        </div>
+        <div className="flex items-center justify-between">
+          <span className="text-white/60">{t('streaming.monitor.labels.presentFps')}</span>
+          <span>{formatFps(t, stats?.presentFps ?? null)}</span>
         </div>
         <div className="w-full overflow-hidden">
           <FrameCountChart

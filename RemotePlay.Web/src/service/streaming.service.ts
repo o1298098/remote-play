@@ -234,4 +234,38 @@ export const streamingService = {
     })
   },
 
+  /**
+   * 获取串流诊断自动采集开关状态
+   */
+  getDiagnosticsCaptureStatus: async (): Promise<ApiResponse<DiagnosticsCaptureStatus>> => {
+    return apiRequest<DiagnosticsCaptureStatus>('/streaming/diagnostics/capture', {
+      method: 'GET',
+    })
+  },
+
+  /**
+   * 开启/关闭串流诊断自动采集（立即生效并持久化）
+   */
+  setDiagnosticsCaptureEnabled: async (
+    enabled: boolean
+  ): Promise<ApiResponse<DiagnosticsCaptureStatus>> => {
+    return apiRequest<DiagnosticsCaptureStatus>('/streaming/diagnostics/capture', {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ enabled }),
+    })
+  },
+
+}
+
+export interface DiagnosticsCaptureStatus {
+  enabled: boolean
+  sampleIntervalSeconds: number
+  retentionDays: number
+  bufferedSamples: number
+  writtenSamples: number
+  lastClientSampleAt?: string | null
+  lastServerSampleAt?: string | null
 }

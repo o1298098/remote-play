@@ -588,7 +588,9 @@
         "resolution": "해상도",
         "latency": "네트워크 RTT",
         "jitterBuffer": "지터 버퍼",
-        "fps": "프레임 속도",
+        "rtpJitter": "RTP 지터",
+        "fps": "디코드 FPS",
+        "presentFps": "표시 FPS",
         "duration": "시간"
       },
       "units": {

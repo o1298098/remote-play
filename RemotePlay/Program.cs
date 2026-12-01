@@ -258,6 +258,13 @@ builder.Services.AddSingleton<RemotePlay.Services.WebRTC.WebRTCSignalingService>
 // 注册延时统计服务
 builder.Services.AddSingleton<RemotePlay.Services.Statistics.LatencyStatisticsService>();
 
+// 串流诊断自动采集
+builder.Services.AddSingleton<RemotePlay.Services.Streaming.Diagnostics.IStreamingDiagnosticsCaptureService,
+    RemotePlay.Services.Streaming.Diagnostics.StreamingDiagnosticsCaptureService>();
+builder.Services.AddHostedService(sp =>
+    (RemotePlay.Services.Streaming.Diagnostics.StreamingDiagnosticsCaptureService)
+    sp.GetRequiredService<RemotePlay.Services.Streaming.Diagnostics.IStreamingDiagnosticsCaptureService>());
+
 // 注册 HLS 清理后台服务
 builder.Services.AddHostedService<RemotePlay.Services.Hls.HlsCleanupService>();
 

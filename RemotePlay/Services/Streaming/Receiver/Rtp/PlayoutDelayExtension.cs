@@ -4,7 +4,8 @@ namespace RemotePlay.Services.Streaming.Receiver.Rtp
 {
     /// <summary>
     /// Chrome/WebRTC playout-delay 扩展：告知接收端允许的播放延迟范围。
-    /// 交互串流应使用 min=max=0，触发低延迟渲染，避免 jitter buffer 随时间涨到数百毫秒。
+    /// 默认使用 <see cref="PlayoutDelay.Balanced"/>（约 40/120ms）；
+    /// 激进 <see cref="PlayoutDelay.LowLatency"/>（0/40）仅作对照，实测易欠缓冲。
     /// 规格：http://www.webrtc.org/experiments/rtp-hdrext/playout-delay
     /// </summary>
     public sealed class PlayoutDelayExtension : RTPHeaderExtension
@@ -123,9 +124,15 @@ namespace RemotePlay.Services.Streaming.Receiver.Rtp
             public static PlayoutDelay Zero => new(0, 0);
 
             /// <summary>
-            /// Chrome 友好：min=0 走低延迟路径，max≈40ms 允许极小抖动缓冲，减少频繁卡死/闪烁。
+            /// 激进低延迟：min=0 / max≈40ms。实测在帧间隔抖动时易欠缓冲、呈现半速，默认改用 <see cref="Balanced"/>。
             /// </summary>
             public static PlayoutDelay LowLatency => new(0, 40);
+
+            /// <summary>
+            /// 均衡包络：min≈40ms / max≈180ms。
+            /// Chromium 前端可在 60–180 自适应；Safari 固定 120。max 不宜过大，避免弱实现按上界囤缓冲。
+            /// </summary>
+            public static PlayoutDelay Balanced => new(40, 180);
         }
     }
 }

@@ -588,7 +588,9 @@
         "resolution": "Разрешение",
         "latency": "Сетевой RTT",
         "jitterBuffer": "Джиттер-буфер",
-        "fps": "Частота кадров",
+        "rtpJitter": "RTP-джиттер",
+        "fps": "FPS декодирования",
+        "presentFps": "FPS отображения",
         "duration": "Время"
       },
       "units": {

@@ -27,7 +27,26 @@ export interface ClientVideoStats {
   totalFreezesDuration: number | null
   decodeFps: number | null
   bitrateKbps: number | null
+  /** 区间平均 jitter buffer 等待（ms），非瞬时队列深度 */
   jitterBufferDelayMs: number | null
+  /** inbound-rtp.jitter（ms），RTP 到达抖动 */
+  rtpJitterMs: number | null
+  /** requestVideoFrameCallback 呈现帧率 */
+  presentFps: number | null
+  /** RTCRtpReceiver.jitterBufferTarget（ms） */
+  jitterBufferTargetMs: number | null
+  /** RTCRtpReceiver.playoutDelayHint（ms） */
+  playoutDelayHintMs: number | null
+  /** 采样时 video 是否 waiting */
+  videoWaiting: boolean | null
+  /** 本采样间隔内 waiting 事件次数 */
+  waitingEventCount: number | null
+  /** 页面是否隐藏 */
+  documentHidden: boolean | null
+  /** HTMLMediaElement.readyState */
+  videoReadyState: number | null
+  /** video.paused */
+  videoPaused: boolean | null
   frameWidth: number | null
   frameHeight: number | null
   decoderImplementation: string | null

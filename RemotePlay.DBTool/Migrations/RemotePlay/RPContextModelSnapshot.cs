@@ -660,6 +660,175 @@ namespace RemotePlay.DBTool.Migrations.RemotePlay
                     b.ToTable("t_device_config", (string)null);
                 });
 
+            modelBuilder.Entity("RemotePlay.Models.DB.Streaming.StreamingDiagnosticsSample", b =>
+                {
+                    b.Property<string>("Id")
+                        .HasMaxLength(50)
+                        .HasColumnType("character varying(50)")
+                        .HasColumnName("id");
+
+                    b.Property<double?>("BitrateKbps")
+                        .HasColumnType("double precision")
+                        .HasColumnName("bitrate_kbps");
+
+                    b.Property<DateTime>("CapturedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("captured_at");
+
+                    b.Property<string>("Codec")
+                        .HasMaxLength(80)
+                        .HasColumnType("character varying(80)")
+                        .HasColumnName("codec");
+
+                    b.Property<string>("ConnectionState")
+                        .HasMaxLength(40)
+                        .HasColumnType("character varying(40)")
+                        .HasColumnName("connection_state");
+
+                    b.Property<double?>("DecodeFps")
+                        .HasColumnType("double precision")
+                        .HasColumnName("decode_fps");
+
+                    b.Property<string>("Decoder")
+                        .HasMaxLength(120)
+                        .HasColumnType("character varying(120)")
+                        .HasColumnName("decoder");
+
+                    b.Property<bool?>("DocumentHidden")
+                        .HasColumnType("boolean")
+                        .HasColumnName("document_hidden");
+
+                    b.Property<long?>("DroppedTotal")
+                        .HasColumnType("bigint")
+                        .HasColumnName("dropped_total");
+
+                    b.Property<JObject>("Extra")
+                        .HasColumnType("jsonb")
+                        .HasColumnName("extra");
+
+                    b.Property<double?>("FrameHeight")
+                        .HasColumnType("double precision")
+                        .HasColumnName("frame_height");
+
+                    b.Property<double?>("FrameWidth")
+                        .HasColumnType("double precision")
+                        .HasColumnName("frame_width");
+
+                    b.Property<double?>("FramesDropped")
+                        .HasColumnType("double precision")
+                        .HasColumnName("frames_dropped");
+
+                    b.Property<int?>("FramesWindow")
+                        .HasColumnType("integer")
+                        .HasColumnName("frames_window");
+
+                    b.Property<double?>("FreezeCount")
+                        .HasColumnType("double precision")
+                        .HasColumnName("freeze_count");
+
+                    b.Property<double?>("JitterBufferMs")
+                        .HasColumnType("double precision")
+                        .HasColumnName("jitter_buffer_ms");
+
+                    b.Property<double?>("JitterBufferTargetMs")
+                        .HasColumnType("double precision")
+                        .HasColumnName("jitter_buffer_target_ms");
+
+                    b.Property<double?>("NackCount")
+                        .HasColumnType("double precision")
+                        .HasColumnName("nack_count");
+
+                    b.Property<double?>("PacketsLost")
+                        .HasColumnType("double precision")
+                        .HasColumnName("packets_lost");
+
+                    b.Property<double?>("PlayoutDelayHintMs")
+                        .HasColumnType("double precision")
+                        .HasColumnName("playout_delay_hint_ms");
+
+                    b.Property<double?>("PresentFps")
+                        .HasColumnType("double precision")
+                        .HasColumnName("present_fps");
+
+                    b.Property<double?>("QueueAgeAvgMs")
+                        .HasColumnType("double precision")
+                        .HasColumnName("queue_age_avg_ms");
+
+                    b.Property<double?>("QueueAgeMaxMs")
+                        .HasColumnType("double precision")
+                        .HasColumnName("queue_age_max_ms");
+
+                    b.Property<int?>("QueueDepth")
+                        .HasColumnType("integer")
+                        .HasColumnName("queue_depth");
+
+                    b.Property<int?>("QueueDepthMax")
+                        .HasColumnType("integer")
+                        .HasColumnName("queue_depth_max");
+
+                    b.Property<double?>("RtpClockMs")
+                        .HasColumnType("double precision")
+                        .HasColumnName("rtp_clock_ms");
+
+                    b.Property<double?>("RtpJitterMs")
+                        .HasColumnType("double precision")
+                        .HasColumnName("rtp_jitter_ms");
+
+                    b.Property<double?>("SendVideoMaxMs")
+                        .HasColumnType("double precision")
+                        .HasColumnName("send_video_max_ms");
+
+                    b.Property<string>("SessionId")
+                        .IsRequired()
+                        .HasMaxLength(80)
+                        .HasColumnType("character varying(80)")
+                        .HasColumnName("session_id");
+
+                    b.Property<string>("Source")
+                        .IsRequired()
+                        .HasMaxLength(20)
+                        .HasColumnType("character varying(20)")
+                        .HasColumnName("source");
+
+                    b.Property<double?>("TimelineDriftMs")
+                        .HasColumnType("double precision")
+                        .HasColumnName("timeline_drift_ms");
+
+                    b.Property<bool?>("VideoPaused")
+                        .HasColumnType("boolean")
+                        .HasColumnName("video_paused");
+
+                    b.Property<double?>("VideoReadyState")
+                        .HasColumnType("double precision")
+                        .HasColumnName("video_ready_state");
+
+                    b.Property<bool?>("VideoWaiting")
+                        .HasColumnType("boolean")
+                        .HasColumnName("video_waiting");
+
+                    b.Property<double?>("WaitingEventCount")
+                        .HasColumnType("double precision")
+                        .HasColumnName("waiting_event_count");
+
+                    b.Property<bool?>("WaitingForIdr")
+                        .HasColumnType("boolean")
+                        .HasColumnName("waiting_for_idr");
+
+                    b.Property<double?>("WallClockMs")
+                        .HasColumnType("double precision")
+                        .HasColumnName("wall_clock_ms");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("CapturedAt");
+
+                    b.HasIndex("SessionId", "CapturedAt");
+
+                    b.HasIndex("Source", "CapturedAt");
+
+                    b.ToTable("t_streaming_diagnostics_sample", (string)null);
+                });
+
             modelBuilder.Entity("RemotePlay.Models.DB.User", b =>
                 {
                     b.Property<string>("Id")

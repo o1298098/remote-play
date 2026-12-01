@@ -1,19 +1,36 @@
 /**
- * 优化 SDP 以降低延迟
+ * 优化 SDP：默认只做局域网 candidate 排序。
+ * 激进的 low-latency / minBufferedPlaybackTime=0 已改为 opt-in（实测易把 present 压到 ~30fps）。
  */
 const VIDEO_MIN_BUFFERED_PLAYBACK_TIME = 0
-/** 音频也压到 0，避免 A/V 同步把视频一起拖慢 */
+/** 音频也压到 0，避免 A/V 同步把视频一起拖慢（仅 aggressiveBufferedHints=true 时写入） */
 const AUDIO_MIN_BUFFERED_PLAYBACK_TIME = 0
 
 export function optimizeSdpForLowLatency(
   sdp: string,
   options?: {
     preferLanCandidates?: boolean
+    /** 默认 false：不写入 x-google-flag:low-latency / minBufferedPlaybackTime=0 */
+    aggressiveBufferedHints?: boolean
   }
 ): string {
   try {
     if (!sdp || typeof sdp !== 'string' || sdp.length < 10) {
       return sdp
+    }
+
+    const preferLan = options?.preferLanCandidates ?? true
+    const aggressiveBufferedHints = options?.aggressiveBufferedHints ?? false
+
+    // 保守档：只重排 candidate，不注入零缓冲提示
+    if (!aggressiveBufferedHints) {
+      const lines = sdp.split(/\r?\n/)
+      const finalLines = preferLan ? reorderCandidatesForLan(lines) : lines
+      const result = finalLines.join('\r\n')
+      if (!result || result.length < sdp.length * 0.5 || !result.includes('v=0') || !result.includes('m=')) {
+        return sdp
+      }
+      return result
     }
 
     const lines = sdp.split(/\r?\n/)
@@ -97,7 +114,6 @@ export function optimizeSdpForLowLatency(
       }
     }
 
-    const preferLan = options?.preferLanCandidates ?? true
     const finalLines = preferLan ? reorderCandidatesForLan(optimizedLines) : optimizedLines
     const result = finalLines.join('\r\n')
 
@@ -223,6 +239,213 @@ export function catchUpVideoLatency(video: HTMLVideoElement | null, jitterBuffer
   const fn = (video as any).__psrpCatchUpLatency
   if (typeof fn === 'function') {
     fn(jitterBufferMs)
+  }
+}
+
+export type JitterBufferCounters = {
+  delay: number | null
+  emitted: number | null
+}
+
+/**
+ * 用两次 getStats 采样的差分估算区间平均 jitter buffer 等待时间（ms）。
+ * 这是已输出样本的平均等待，不是瞬时队列深度。
+ * 计数器重置 / 无输出时返回 null，并由 nextBaseline 重建采样基线。
+ */
+export function computeJitterBufferIntervalAvgMs(
+  current: JitterBufferCounters,
+  previous: JitterBufferCounters | null
+): { avgMs: number | null; nextBaseline: JitterBufferCounters } {
+  if (current.delay == null || current.emitted == null) {
+    return { avgMs: null, nextBaseline: { delay: null, emitted: null } }
+  }
+
+  if (!previous || previous.delay == null || previous.emitted == null) {
+    return { avgMs: null, nextBaseline: current }
+  }
+
+  const delayDiff = current.delay - previous.delay
+  const emittedDiff = current.emitted - previous.emitted
+
+  // SSRC/track 切换或统计重置时计数器会回落
+  if (emittedDiff < 0 || delayDiff < 0) {
+    return { avgMs: null, nextBaseline: current }
+  }
+
+  // 本区间没有输出样本：样本无效，保留原基线
+  if (emittedDiff === 0) {
+    return { avgMs: null, nextBaseline: previous }
+  }
+
+  return {
+    avgMs: (delayDiff / emittedDiff) * 1000,
+    nextBaseline: current,
+  }
+}
+
+/** 自适应 jitterBufferTarget：稳则慢降，卡顿/抖动则快升（单位 ms） */
+export type AdaptiveJitterTargetInput = {
+  jitterBufferMs: number | null
+  rtpJitterMs: number | null
+  freezeCount: number | null
+  waitingEventCount: number | null
+}
+
+export type AdaptiveJitterTargetController = {
+  getTargetMs: () => number
+  /** @returns 是否相对上次对外应用值发生了变化（≥5ms） */
+  update: (input: AdaptiveJitterTargetInput) => { targetMs: number; changed: boolean }
+  reset: () => void
+}
+
+export function createAdaptiveJitterTargetController(options?: {
+  minMs?: number
+  maxMs?: number
+  initialMs?: number
+}): AdaptiveJitterTargetController {
+  const minMs = options?.minMs ?? 60
+  const maxMs = options?.maxMs ?? 180
+  const initialMs = Math.min(maxMs, Math.max(minMs, options?.initialMs ?? 100))
+  let targetMs = initialMs
+  let lastAppliedMs = initialMs
+  let stableTicks = 0
+  let lastFreezeCount: number | null = null
+
+  const clamp = (v: number) => Math.min(maxMs, Math.max(minMs, v))
+  const quantize = (v: number) => Math.round(v / 5) * 5
+
+  return {
+    getTargetMs: () => targetMs,
+    update: (input) => {
+      let next = targetMs
+      const freezeCount =
+        typeof input.freezeCount === 'number' && Number.isFinite(input.freezeCount)
+          ? input.freezeCount
+          : null
+      const freezeDelta =
+        freezeCount != null && lastFreezeCount != null
+          ? Math.max(0, freezeCount - lastFreezeCount)
+          : 0
+      if (freezeCount != null) {
+        lastFreezeCount = freezeCount
+      }
+
+      const jb = input.jitterBufferMs
+      const rtpJitter = input.rtpJitterMs
+      const waitingEvents = input.waitingEventCount ?? 0
+
+      // 快升：有卡顿 / waiting / 实测 JB 远超目标 / RTP 抖动偏大
+      if (freezeDelta > 0) {
+        next += 30 * Math.min(freezeDelta, 3)
+        stableTicks = 0
+      }
+      if (waitingEvents > 0) {
+        next += 20
+        stableTicks = 0
+      }
+      if (typeof jb === 'number' && Number.isFinite(jb) && jb > Math.max(300, targetMs * 2)) {
+        next += 20
+        stableTicks = 0
+      }
+      if (typeof rtpJitter === 'number' && Number.isFinite(rtpJitter) && rtpJitter >= 20) {
+        next += 15
+        stableTicks = 0
+      }
+
+      // 慢降：连续平稳才下调，避免在临界来回抖
+      const jbOk =
+        typeof jb === 'number' &&
+        Number.isFinite(jb) &&
+        jb <= targetMs * 1.4 &&
+        jb >= Math.min(40, targetMs * 0.35)
+      const rtpOk =
+        rtpJitter == null || !Number.isFinite(rtpJitter) || rtpJitter < 10
+      if (freezeDelta === 0 && waitingEvents <= 0 && jbOk && rtpOk) {
+        stableTicks += 1
+        if (stableTicks >= 3) {
+          next -= 5
+          stableTicks = 0
+        }
+      } else if (freezeDelta === 0 && waitingEvents <= 0) {
+        // 未达升降条件时保持计数，但不清零太狠——仅在明确异常时已清零
+      }
+
+      next = quantize(clamp(next))
+      targetMs = next
+      const changed = Math.abs(next - lastAppliedMs) >= 5
+      if (changed) {
+        lastAppliedMs = next
+      }
+      return { targetMs: next, changed }
+    },
+    reset: () => {
+      targetMs = initialMs
+      lastAppliedMs = initialMs
+      stableTicks = 0
+      lastFreezeCount = null
+    },
+  }
+}
+
+export type PresentFpsTracker = {
+  getFps: () => number | null
+  stop: () => void
+}
+
+/** 用 requestVideoFrameCallback 统计实际呈现帧率（区分于 framesDecoded） */
+export function createPresentFpsTracker(video: HTMLVideoElement): PresentFpsTracker {
+  let frameCount = 0
+  let windowStart = performance.now()
+  let lastFps: number | null = null
+  let lastFrameAt = 0
+  let stopped = false
+  let handle: number | null = null
+  /** 超过该时间没有新呈现帧，则视为无效，避免沿用旧 FPS */
+  const STALE_MS = 1500
+  const anyVideo = video as HTMLVideoElement & {
+    requestVideoFrameCallback?: (cb: (now: number) => void) => number
+    cancelVideoFrameCallback?: (handle: number) => void
+  }
+
+  const schedule = () => {
+    if (stopped || typeof anyVideo.requestVideoFrameCallback !== 'function') {
+      return
+    }
+    handle = anyVideo.requestVideoFrameCallback(() => {
+      if (stopped) return
+      frameCount++
+      const now = performance.now()
+      lastFrameAt = now
+      const elapsed = now - windowStart
+      if (elapsed >= 1000) {
+        lastFps = (frameCount * 1000) / elapsed
+        frameCount = 0
+        windowStart = now
+      }
+      schedule()
+    })
+  }
+
+  schedule()
+
+  return {
+    getFps: () => {
+      if (lastFrameAt <= 0 || performance.now() - lastFrameAt > STALE_MS) {
+        return null
+      }
+      return lastFps
+    },
+    stop: () => {
+      stopped = true
+      if (handle != null && typeof anyVideo.cancelVideoFrameCallback === 'function') {
+        try {
+          anyVideo.cancelVideoFrameCallback(handle)
+        } catch {
+          // ignore
+        }
+      }
+      handle = null
+    },
   }
 }
 

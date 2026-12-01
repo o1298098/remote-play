@@ -16,6 +16,8 @@ namespace RemotePlay.Services.Streaming.Receiver.Video
         // 上游偶尔突发；过小会频繁满队并进入等 IDR（卡顿+码率塌缩），过大才容易堆延迟
         private const int QUEUE_CAPACITY = 12;
         private static readonly TimeSpan SlowSendThreshold = TimeSpan.FromMilliseconds(50);
+        /// <summary>队列等待超过该阈值时打 Warning，帮助对照客户端周期性缓冲上涨。</summary>
+        private static readonly TimeSpan HighQueueAgeThreshold = TimeSpan.FromMilliseconds(80);
         private const uint VIDEO_CLOCK_RATE = 90000;
         private const uint DEFAULT_FRAME_DURATION = VIDEO_CLOCK_RATE / 60;
         private static readonly TimeSpan KeyframeRetryInterval = TimeSpan.FromSeconds(1);
@@ -40,6 +42,7 @@ namespace RemotePlay.Services.Streaming.Receiver.Video
         private long _droppedCount;
         private long _lastStatsLogTicks;
         private long _lastSlowSendLogTicks;
+        private long _lastHighQueueAgeLogTicks;
         private long _lastSendWallTicks;
         private const uint MIN_FRAME_DURATION = VIDEO_CLOCK_RATE / 240; // ~4.1ms
         private const uint MAX_FRAME_DURATION = VIDEO_CLOCK_RATE / 15;  // ~66ms，避免一次卡顿把时间线拉飞
@@ -53,10 +56,15 @@ namespace RemotePlay.Services.Streaming.Receiver.Video
         private uint _windowMinDuration = uint.MaxValue;
         private uint _windowMaxDuration;
         private double _windowMaxSendMs;
+        private double _windowQueueAgeSumMs;
+        private double _windowMaxQueueAgeMs;
+        private int _windowMaxQueueDepth;
+        private long _windowRtpDurationSum;
 
         private Action<long>? _onPacketSent;
         private Action? _onKeyframeRequest;
         private Func<string>? _diagnosticsSuffix;
+        private Action<VideoSendWindowStats>? _onWindowStats;
 
         public VideoPipeline(ILogger? logger, RTCPeerConnection peerConnection, string codec)
         {
@@ -83,6 +91,11 @@ namespace RemotePlay.Services.Streaming.Receiver.Video
         /// 附加到周期性诊断日志末尾的额外信息（例如 RTCP 统计）
         /// </summary>
         public void SetDiagnosticsSuffix(Func<string> suffix) => _diagnosticsSuffix = suffix;
+
+        /// <summary>
+        /// 每个诊断窗口结束时回调（用于落库采集）
+        /// </summary>
+        public void SetOnWindowStats(Action<VideoSendWindowStats>? callback) => _onWindowStats = callback;
 
         public void SetCodec(string? codec)
         {
@@ -219,6 +232,11 @@ namespace RemotePlay.Services.Streaming.Receiver.Video
                     try
                     {
                         long sendStart = Stopwatch.GetTimestamp();
+                        double queueAgeMs = frame.ArrivalTicks > 0
+                            ? Stopwatch.GetElapsedTime(frame.ArrivalTicks, sendStart).TotalMilliseconds
+                            : 0;
+                        int queueDepth = _channel.Reader.Count;
+
                         // SendVideo 的第一个参数是"本帧到下一帧的时长"，SIPSorcery 用当前时间戳发送本帧后再累加该值
                         _peerConnection.SendVideo(duration, frame.Data);
                         Interlocked.Increment(ref _sentCount);
@@ -232,12 +250,25 @@ namespace RemotePlay.Services.Streaming.Receiver.Video
                         _windowMinDuration = Math.Min(_windowMinDuration, duration);
                         _windowMaxDuration = Math.Max(_windowMaxDuration, duration);
                         _windowMaxSendMs = Math.Max(_windowMaxSendMs, sendTime.TotalMilliseconds);
+                        _windowQueueAgeSumMs += queueAgeMs;
+                        _windowMaxQueueAgeMs = Math.Max(_windowMaxQueueAgeMs, queueAgeMs);
+                        _windowMaxQueueDepth = Math.Max(_windowMaxQueueDepth, queueDepth + 1); // +1 含正在发送的本帧
+                        _windowRtpDurationSum += duration;
 
                         if (sendTime > SlowSendThreshold && Stopwatch.GetElapsedTime(_lastSlowSendLogTicks) > StatsLogInterval)
                         {
                             _lastSlowSendLogTicks = Stopwatch.GetTimestamp();
                             _logger?.LogWarning("⚠️ SendVideo took {Ms:F0}ms (frame size {Size} bytes, IDR={Idr}); sender may be blocked",
                                 sendTime.TotalMilliseconds, frame.Data.Length, frame.IsIdr);
+                        }
+
+                        if (queueAgeMs >= HighQueueAgeThreshold.TotalMilliseconds
+                            && Stopwatch.GetElapsedTime(_lastHighQueueAgeLogTicks) > StatsLogInterval)
+                        {
+                            _lastHighQueueAgeLogTicks = Stopwatch.GetTimestamp();
+                            _logger?.LogWarning(
+                                "⚠️ Frame queue age high: {AgeMs:F0}ms (queueDepth≈{Depth}, IDR={Idr}, size={Size}B); server send backlog may inflate client jitter buffer",
+                                queueAgeMs, queueDepth + 1, frame.IsIdr, frame.Data.Length);
                         }
                     }
                     catch (Exception ex)
@@ -297,14 +328,50 @@ namespace RemotePlay.Services.Streaming.Receiver.Video
                 _logger?.LogDebug(ex, "Failed to get diagnostics suffix");
             }
 
+            double avgQueueAgeMs = _windowFrames > 0 ? _windowQueueAgeSumMs / _windowFrames : 0;
+            double bitrateKbps = _windowBytes * 8 / 1000.0 / elapsed.TotalSeconds;
+            int queueNow = _channel.Reader.Count;
+            long droppedTotal = Interlocked.Read(ref _droppedCount);
+            bool waitingForIdr = _waitingForIdr;
+            double wallClockMs = elapsed.TotalMilliseconds;
+            // 窗口内累加的 RTP duration（90kHz）换算成毫秒；与墙钟对比可发现媒体时钟是否超前
+            double rtpClockMs = _windowRtpDurationSum * 1000.0 / VIDEO_CLOCK_RATE;
+            double timelineDriftMs = rtpClockMs - wallClockMs;
+
             _logger?.LogDebug(
                 "WebRTC send diagnostics: frames={Frames} (IDR sent={IdrSent}, IDR received={IdrReceived}) bitrate={Kbps:F0}kbps maxFrame={MaxFrame}B " +
-                "RTP frame interval={MinDur}-{MaxDur} SendVideo max={MaxSendMs:F1}ms total sent/dropped/failed={Sent}/{Dropped}/{Failed} queue={Queue} waitingForIdr={Waiting} {Suffix}",
+                "RTP frame interval={MinDur}-{MaxDur} SendVideo max={MaxSendMs:F1}ms " +
+                "queueAge avg/max={QueueAgeAvgMs:F0}/{QueueAgeMaxMs:F0}ms queueDepth now/max={QueueNow}/{QueueMax} " +
+                "rtpClock={RtpClockMs:F0}ms wall={WallMs:F0}ms drift={DriftMs:F0}ms " +
+                "total sent/dropped/failed={Sent}/{Dropped}/{Failed} waitingForIdr={Waiting} {Suffix}",
                 _windowFrames, _windowIdrSent, Interlocked.Exchange(ref _windowIdrReceived, 0),
-                _windowBytes * 8 / 1000.0 / elapsed.TotalSeconds, _windowMaxFrameBytes,
+                bitrateKbps, _windowMaxFrameBytes,
                 _windowFrames > 0 ? _windowMinDuration : 0, _windowMaxDuration, _windowMaxSendMs,
-                Interlocked.Read(ref _sentCount), Interlocked.Read(ref _droppedCount), Interlocked.Read(ref _failedCount),
-                _channel.Reader.Count, _waitingForIdr, suffix);
+                avgQueueAgeMs, _windowMaxQueueAgeMs, queueNow, _windowMaxQueueDepth,
+                rtpClockMs, wallClockMs, timelineDriftMs,
+                Interlocked.Read(ref _sentCount), droppedTotal, Interlocked.Read(ref _failedCount),
+                waitingForIdr, suffix);
+
+            try
+            {
+                _onWindowStats?.Invoke(new VideoSendWindowStats(
+                    FramesWindow: _windowFrames,
+                    BitrateKbps: bitrateKbps,
+                    SendVideoMaxMs: _windowMaxSendMs,
+                    QueueAgeAvgMs: avgQueueAgeMs,
+                    QueueAgeMaxMs: _windowMaxQueueAgeMs,
+                    QueueDepth: queueNow,
+                    QueueDepthMax: _windowMaxQueueDepth,
+                    DroppedTotal: droppedTotal,
+                    WaitingForIdr: waitingForIdr,
+                    RtpClockMs: rtpClockMs,
+                    WallClockMs: wallClockMs,
+                    TimelineDriftMs: timelineDriftMs));
+            }
+            catch (Exception ex)
+            {
+                _logger?.LogDebug(ex, "VideoPipeline window stats callback failed");
+            }
 
             _windowFrames = 0;
             _windowIdrSent = 0;
@@ -313,6 +380,10 @@ namespace RemotePlay.Services.Streaming.Receiver.Video
             _windowMinDuration = uint.MaxValue;
             _windowMaxDuration = 0;
             _windowMaxSendMs = 0;
+            _windowQueueAgeSumMs = 0;
+            _windowMaxQueueAgeMs = 0;
+            _windowMaxQueueDepth = 0;
+            _windowRtpDurationSum = 0;
         }
 
         public (long sent, long failed, long dropped, int queueSize) GetStats()
@@ -392,4 +463,18 @@ namespace RemotePlay.Services.Streaming.Receiver.Video
             _cts.Dispose();
         }
     }
+
+    internal readonly record struct VideoSendWindowStats(
+        int FramesWindow,
+        double BitrateKbps,
+        double SendVideoMaxMs,
+        double QueueAgeAvgMs,
+        double QueueAgeMaxMs,
+        int QueueDepth,
+        int QueueDepthMax,
+        long DroppedTotal,
+        bool WaitingForIdr,
+        double RtpClockMs,
+        double WallClockMs,
+        double TimelineDriftMs);
 }

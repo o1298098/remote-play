@@ -588,7 +588,9 @@
         "resolution": "Auflösung",
         "latency": "Netzwerk-RTT",
         "jitterBuffer": "Jitter-Puffer",
-        "fps": "Bildrate",
+        "rtpJitter": "RTP-Jitter",
+        "fps": "Decode-FPS",
+        "presentFps": "Present-FPS",
         "duration": "Dauer"
       },
       "units": {

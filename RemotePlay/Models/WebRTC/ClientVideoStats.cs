@@ -18,7 +18,28 @@ namespace RemotePlay.Models.WebRTC
         public double? TotalFreezesDuration { get; set; }
         public double? DecodeFps { get; set; }
         public double? BitrateKbps { get; set; }
+        /// <summary>
+        /// 采样区间内已输出样本的平均 jitter buffer 等待时间（ms），非瞬时队列深度、非会话累计平均。
+        /// </summary>
         public double? JitterBufferDelayMs { get; set; }
+        /// <summary>inbound-rtp.jitter（秒→毫秒），RTP 到达抖动，不是 jitter buffer 积压。</summary>
+        public double? RtpJitterMs { get; set; }
+        /// <summary>requestVideoFrameCallback 统计的呈现帧率。</summary>
+        public double? PresentFps { get; set; }
+        /// <summary>RTCRtpReceiver.jitterBufferTarget（ms），浏览器当前缓冲目标。</summary>
+        public double? JitterBufferTargetMs { get; set; }
+        /// <summary>RTCRtpReceiver.playoutDelayHint（秒→毫秒）。</summary>
+        public double? PlayoutDelayHintMs { get; set; }
+        /// <summary>采样时 video 是否处于 waiting（等帧）。</summary>
+        public bool? VideoWaiting { get; set; }
+        /// <summary>本采样间隔内 waiting 事件次数。</summary>
+        public double? WaitingEventCount { get; set; }
+        /// <summary>document.hidden / 页面不可见。</summary>
+        public bool? DocumentHidden { get; set; }
+        /// <summary>HTMLMediaElement.readyState</summary>
+        public double? VideoReadyState { get; set; }
+        /// <summary>video.paused</summary>
+        public bool? VideoPaused { get; set; }
         public double? FrameWidth { get; set; }
         public double? FrameHeight { get; set; }
         public string? DecoderImplementation { get; set; }

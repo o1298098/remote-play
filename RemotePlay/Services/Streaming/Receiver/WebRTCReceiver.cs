@@ -13,6 +13,7 @@ using Concentus;
 using Concentus.Enums;
 using Concentus.Structs;
 using RemotePlay.Services.Statistics;
+using RemotePlay.Services.Streaming.Diagnostics;
 using RemotePlay.Services.Streaming.Receiver.Rtp;
 using RemotePlay.Services.Streaming.Receiver.Video;
 
@@ -25,6 +26,7 @@ namespace RemotePlay.Services.Streaming.Receiver
     {
         private readonly ILogger<WebRTCReceiver> _logger;
         private readonly string _sessionId;
+        private readonly IStreamingDiagnosticsCaptureService? _diagnosticsCapture;
         private readonly LatencyStatisticsService? _latencyStats;
         private RTCPeerConnection? _peerConnection;
         private MediaStreamTrack? _videoTrack;
@@ -123,12 +125,14 @@ namespace RemotePlay.Services.Streaming.Receiver
             RTCPeerConnection peerConnection,
             ILogger<WebRTCReceiver> logger,
             LatencyStatisticsService? latencyStats = null,
-            string? preferredVideoCodec = null)
+            string? preferredVideoCodec = null,
+            IStreamingDiagnosticsCaptureService? diagnosticsCapture = null)
         {
             _sessionId = sessionId;
             _peerConnection = peerConnection;
             _logger = logger;
             _latencyStats = latencyStats;
+            _diagnosticsCapture = diagnosticsCapture;
             _preferredVideoCodec = NormalizePreferredVideoCodec(preferredVideoCodec);
             
             _logger.LogInformation("🎬 WebRTCReceiver initialized - SessionId: {SessionId}", _sessionId);
@@ -466,7 +470,7 @@ namespace RemotePlay.Services.Streaming.Receiver
             // Chrome 136+ 会选择 HEVC，旧版本浏览器会选择 H.264
             var videoFormats = BuildVideoFormats(h264Format, hevcFormat);
 
-            // playout-delay=0/0：让 Chrome 走低延迟渲染，否则默认 max≈10s，画面缓冲会随时间涨到数百毫秒
+            // playout-delay 扩展：协商后由 ApplyZeroPlayoutDelayHints 写入 40/180ms
             var videoHeaderExtensions = new Dictionary<int, RTPHeaderExtension>
             {
                 { 1, new AbsSendTimeExtension(1) },
@@ -552,7 +556,8 @@ namespace RemotePlay.Services.Streaming.Receiver
         }
 
         /// <summary>
-        /// 持续告知接收端 playout-delay=0/0，避免 Chrome 使用默认大缓冲并随时间抬高延迟。
+        /// 告知接收端 playout-delay≈40/180ms 包络，避免默认超大缓冲，
+        /// 同时覆盖 Chromium 自适应目标上界（Safari 前端固定 120）。
         /// </summary>
         private void ApplyZeroPlayoutDelayHints()
         {
@@ -563,8 +568,7 @@ namespace RemotePlay.Services.Streaming.Receiver
 
             try
             {
-                // 0/40ms：保留低延迟，同时避免 Chrome 在 jitterBufferTarget=0 时频繁欠载卡死
-                var hint = PlayoutDelayExtension.PlayoutDelay.LowLatency;
+                var hint = PlayoutDelayExtension.PlayoutDelay.Balanced;
                 _peerConnection.VideoStream?.SetRtpHeaderExtensionValue(
                     PlayoutDelayExtension.RTP_HEADER_EXTENSION_URI, hint);
                 _peerConnection.AudioStream?.SetRtpHeaderExtensionValue(
@@ -572,7 +576,7 @@ namespace RemotePlay.Services.Streaming.Receiver
             }
             catch (Exception ex)
             {
-                _logger.LogDebug(ex, "Failed to apply playout-delay=0 RTP header extension");
+                _logger.LogDebug(ex, "Failed to apply playout-delay=40/180 RTP header extension");
             }
         }
         
@@ -594,6 +598,26 @@ namespace RemotePlay.Services.Streaming.Receiver
                     });
                     pipeline.SetOnKeyframeRequest(() => OnKeyframeRequested?.Invoke(this, EventArgs.Empty));
                     pipeline.SetDiagnosticsSuffix(GetRtcpDiagnostics);
+                    pipeline.SetOnWindowStats(stats =>
+                    {
+                        _diagnosticsCapture?.RecordServerSample(new ServerSendDiagnosticsSnapshot
+                        {
+                            SessionId = _sessionId,
+                            CapturedAt = DateTime.UtcNow,
+                            FramesWindow = stats.FramesWindow,
+                            BitrateKbps = stats.BitrateKbps,
+                            SendVideoMaxMs = stats.SendVideoMaxMs,
+                            QueueAgeAvgMs = stats.QueueAgeAvgMs,
+                            QueueAgeMaxMs = stats.QueueAgeMaxMs,
+                            QueueDepth = stats.QueueDepth,
+                            QueueDepthMax = stats.QueueDepthMax,
+                            DroppedTotal = stats.DroppedTotal,
+                            WaitingForIdr = stats.WaitingForIdr,
+                            RtpClockMs = stats.RtpClockMs,
+                            WallClockMs = stats.WallClockMs,
+                            TimelineDriftMs = stats.TimelineDriftMs
+                        });
+                    });
                     _videoPipeline = pipeline;
 
                     _logger.LogInformation("✅ Video send pipeline initialized (Codec={Codec}, H264 PT={H264}, HEVC PT={Hevc})",

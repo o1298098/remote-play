@@ -19,6 +19,7 @@ namespace RemotePlay.Models.Context
         public virtual DbSet<Models.DB.Base.Settings> Settings { get; set; } = null!;
         public virtual DbSet<Models.DB.Base.Log> Logs { get; set; } = null!;
         public virtual DbSet<Models.DB.Base.Enum> Enums { get; set; } = null!;
+        public virtual DbSet<Models.DB.Streaming.StreamingDiagnosticsSample> StreamingDiagnosticsSamples { get; set; } = null!;
         
         protected override void OnModelCreating(ModelBuilder modelBuilder)
         {
@@ -85,6 +86,16 @@ namespace RemotePlay.Models.Context
                 entity.HasIndex(e => new { e.EnumType, e.EnumKey }).IsUnique();
                 entity.HasIndex(e => e.EnumType);
                 entity.HasIndex(e => e.SortOrder);
+            });
+            #endregion
+
+            #region streaming diagnostics
+            modelBuilder.Entity<Models.DB.Streaming.StreamingDiagnosticsSample>(entity =>
+            {
+                entity.ToTable("t_streaming_diagnostics_sample");
+                entity.HasIndex(e => new { e.SessionId, e.CapturedAt });
+                entity.HasIndex(e => e.CapturedAt);
+                entity.HasIndex(e => new { e.Source, e.CapturedAt });
             });
             #endregion
 

@@ -12,7 +12,7 @@ namespace RemotePlay.Services.Streaming.Receiver.Video
         public long FrameIndex { get; }
 
         /// <summary>
-        /// 到达时间（Stopwatch ticks），用于计算 RTP 帧间隔
+        /// 入队时间（Stopwatch ticks），用于计算 frameQueueAgeMs = 发送时刻 - 入队时刻。
         /// </summary>
         public long ArrivalTicks { get; }
 

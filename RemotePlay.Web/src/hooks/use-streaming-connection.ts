@@ -23,8 +23,11 @@ import {
 import { apiRequest } from '@/service/api-client'
 import {
   catchUpVideoLatency,
+  computeJitterBufferIntervalAvgMs,
+  createPresentFpsTracker,
   optimizeSdpForLowLatency,
   optimizeVideoForLowLatency,
+  type PresentFpsTracker,
 } from '@/utils/webrtc-optimization'
 import { isChromiumLike, isSafariLike } from '@/utils/browser'
 import { createRemoteAudioController, type RemoteAudioController } from '@/utils/remote-audio'
@@ -107,9 +110,17 @@ export interface StreamingMonitorStats {
   videoBitrateKbps: number | null
   resolution: { width: number; height: number } | null
   latencyMs: number | null
-  /** 浏览器 jitter buffer 平均延迟（更接近画面滞后） */
+  /**
+   * 采样区间内已输出样本的平均 jitter buffer 等待（ms）。
+   * 不是瞬时队列深度；无效采样为 null，不会沿用旧值。
+   */
   jitterBufferMs: number | null
+  /** inbound-rtp.jitter（ms），RTP 到达抖动 */
+  rtpJitterMs: number | null
+  /** framesDecoded 区间帧率 */
   fps: number | null
+  /** requestVideoFrameCallback 呈现帧率 */
+  presentFps: number | null
   streamingDurationMs: number | null
   frameCountHistory: FrameCountDataPoint[]
 }
@@ -193,7 +204,12 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
     framesDecoded: number | null
     jitterBufferDelay: number | null
     jitterBufferEmittedCount: number | null
+    videoSsrc: number | null
   } | null>(null)
+  const presentFpsTrackerRef = useRef<PresentFpsTracker | null>(null)
+  /** 本采样间隔内 video waiting 次数；采样后清零 */
+  const waitingEventCountRef = useRef(0)
+  const videoWaitingRef = useRef(false)
   const frameCountHistoryRef = useRef<FrameCountDataPoint[]>([])
   const streamingStartTimeRef = useRef<number | null>(null)
   const webrtcSessionIdRef = useRef<string | null>(null)
@@ -577,13 +593,11 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
     ]
   )
 
-  const applyReceiverLatencyHints = useCallback((receiver: RTCRtpReceiver) => {
+  const applyReceiverLatencyHints = useCallback((receiver: RTCRtpReceiver, targetMs?: number) => {
     const anyReceiver = receiver as any
-    // Chrome 把 target=0 执行得很“硬”，容易欠载→断链 P 帧→硬件解码器楔死。
-    // Safari 基本忽略这些提示。Chromium 用约 50ms 换稳定性，其它浏览器仍偏激进。
-    const chromium = isChromiumLike()
-    const preferredDelaySec = chromium ? 0.05 : 0
-    const preferredTargetMs = chromium ? 50 : 0
+    // 全浏览器固定 jbt（默认 100ms）。自适应在卡顿时会抬 target，实测反而加重卡顿。
+    const preferredTargetMs = targetMs ?? 100
+    const preferredDelaySec = preferredTargetMs / 1000
     try {
       if ('playoutDelayHint' in anyReceiver) {
         anyReceiver.playoutDelayHint = preferredDelaySec
@@ -600,10 +614,11 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
   }, [])
 
   const reinforceLatencyHints = useCallback(
-    (pc: RTCPeerConnection | null) => {
+    (pc: RTCPeerConnection | null, targetMs?: number) => {
       if (!pc) return
       try {
-        pc.getReceivers().forEach((receiver) => applyReceiverLatencyHints(receiver))
+        const fixedTargetMs = targetMs ?? 100
+        pc.getReceivers().forEach((receiver) => applyReceiverLatencyHints(receiver, fixedTargetMs))
       } catch (error) {
         console.warn('⚠️ 刷新接收器延迟提示失败:', error)
       }
@@ -640,13 +655,11 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
       let frameWidth: number | null = null
       let frameHeight: number | null = null
       let latencyMs: number | null = null
-      let jitterBufferMs: number | null = null
       let framesDecoded: number | null = null
       let jitterBufferDelay: number | null = null
       let jitterBufferEmittedCount: number | null = null
-
-      // 浏览器可能在运行中重置 hint，统计刷新时再压一次低延迟目标
-      reinforceLatencyHints(peerConnection)
+      let rtpJitterMs: number | null = null
+      let videoSsrc: number | null = null
 
       statsReport.forEach((report) => {
         const anyReport = report as any
@@ -657,13 +670,15 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
 
           if (anyReport.kind === 'video') {
             videoInboundBytes += bytesReceived
+            if (typeof anyReport.ssrc === 'number') {
+              videoSsrc = anyReport.ssrc
+            }
             if (typeof anyReport.frameWidth === 'number') {
               frameWidth = anyReport.frameWidth
             }
             if (typeof anyReport.frameHeight === 'number') {
               frameHeight = anyReport.frameHeight
             }
-            // 获取解码的帧数（用于计算帧率）
             if (typeof anyReport.framesDecoded === 'number') {
               framesDecoded = anyReport.framesDecoded
             }
@@ -672,6 +687,9 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
             }
             if (typeof anyReport.jitterBufferEmittedCount === 'number') {
               jitterBufferEmittedCount = anyReport.jitterBufferEmittedCount
+            }
+            if (typeof anyReport.jitter === 'number') {
+              rtpJitterMs = anyReport.jitter * 1000
             }
           }
         }
@@ -688,17 +706,16 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
         }
       })
 
-      // 从 WebRTC 统计信息计算帧率
       let fps: number | null = null
       const now = performance.now()
       const previous = previousStatsRef.current
-      
+      const presentFps = presentFpsTrackerRef.current?.getFps() ?? null
+
       if (framesDecoded !== null && previous !== null && previous.framesDecoded !== null) {
         const elapsedSeconds = (now - previous.timestamp) / 1000
         if (elapsedSeconds > 0) {
           const framesDiff = Math.max(0, framesDecoded - previous.framesDecoded)
           fps = framesDiff / elapsedSeconds
-          // 确保帧率是有效数字
           if (!Number.isFinite(fps) || fps < 0) {
             fps = null
           }
@@ -707,11 +724,11 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
 
       const currentTime = Date.now()
       const tenMinutesAgo = currentTime - 10 * 60 * 1000
-      
+
       frameCountHistoryRef.current = frameCountHistoryRef.current.filter(
         (point) => point.timestamp >= tenMinutesAgo
       )
-      
+
       if (fps !== null && Number.isFinite(fps) && fps >= 0) {
         frameCountHistoryRef.current.push({
           timestamp: currentTime,
@@ -719,32 +736,26 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
         })
       }
 
-      // 计算串流时长
       let streamingDurationMs: number | null = null
       if (streamingStartTimeRef.current !== null) {
         streamingDurationMs = Date.now() - streamingStartTimeRef.current
       }
 
-      // 用采样区间增量估算“当前”画面缓冲；累计平均值会被早期高延迟拖住，看起来会慢慢涨到 300ms
-      if (
+      // SSRC 变化视为新流：丢弃旧基线，避免假延迟
+      const previousForJitter =
         previous &&
-        jitterBufferDelay !== null &&
-        jitterBufferEmittedCount !== null &&
-        previous.jitterBufferDelay !== null &&
-        previous.jitterBufferEmittedCount !== null
-      ) {
-        const delayDiff = jitterBufferDelay - previous.jitterBufferDelay
-        const emittedDiff = jitterBufferEmittedCount - previous.jitterBufferEmittedCount
-        if (emittedDiff > 0 && delayDiff >= 0) {
-          jitterBufferMs = (delayDiff / emittedDiff) * 1000
-        }
-      } else if (
-        jitterBufferDelay !== null &&
-        jitterBufferEmittedCount !== null &&
-        jitterBufferEmittedCount > 0
-      ) {
-        jitterBufferMs = (jitterBufferDelay / jitterBufferEmittedCount) * 1000
-      }
+        (previous.videoSsrc == null || videoSsrc == null || previous.videoSsrc === videoSsrc)
+          ? {
+              delay: previous.jitterBufferDelay,
+              emitted: previous.jitterBufferEmittedCount,
+            }
+          : null
+
+      const jitterResult = computeJitterBufferIntervalAvgMs(
+        { delay: jitterBufferDelay, emitted: jitterBufferEmittedCount },
+        previousForJitter
+      )
+      const jitterBufferMs = jitterResult.avgMs
 
       if (!previous) {
         previousStatsRef.current = {
@@ -753,8 +764,9 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
           bytesSent: totalOutboundBytes,
           videoBytesReceived: videoInboundBytes,
           framesDecoded: framesDecoded ?? null,
-          jitterBufferDelay,
-          jitterBufferEmittedCount,
+          jitterBufferDelay: jitterResult.nextBaseline.delay,
+          jitterBufferEmittedCount: jitterResult.nextBaseline.emitted,
+          videoSsrc,
         }
 
         setConnectionStats((prev) => ({
@@ -766,8 +778,10 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
               ? { width: frameWidth, height: frameHeight }
               : prev?.resolution ?? null,
           latencyMs: latencyMs ?? prev?.latencyMs ?? null,
-          jitterBufferMs: jitterBufferMs ?? prev?.jitterBufferMs ?? null,
+          jitterBufferMs,
+          rtpJitterMs,
           fps: fps ?? prev?.fps ?? null,
+          presentFps,
           streamingDurationMs: streamingDurationMs,
           frameCountHistory: [...frameCountHistoryRef.current],
         }))
@@ -794,8 +808,9 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
         bytesSent: totalOutboundBytes,
         videoBytesReceived: videoInboundBytes,
         framesDecoded: framesDecoded ?? previous.framesDecoded ?? 0,
-        jitterBufferDelay,
-        jitterBufferEmittedCount,
+        jitterBufferDelay: jitterResult.nextBaseline.delay,
+        jitterBufferEmittedCount: jitterResult.nextBaseline.emitted,
+        videoSsrc,
       }
 
       setConnectionStats((prev) => ({
@@ -807,8 +822,10 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
             ? { width: frameWidth, height: frameHeight }
             : prev?.resolution ?? null,
         latencyMs: latencyMs ?? prev?.latencyMs ?? null,
-        jitterBufferMs: jitterBufferMs ?? prev?.jitterBufferMs ?? null,
+        jitterBufferMs,
+        rtpJitterMs,
         fps: fps ?? prev?.fps ?? null,
+        presentFps,
         streamingDurationMs: streamingDurationMs,
         frameCountHistory: [...frameCountHistoryRef.current],
       }))
@@ -817,7 +834,7 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
     } catch (error) {
       console.warn('获取 WebRTC 统计信息失败:', error)
     }
-  }, [reinforceLatencyHints, videoRef])
+  }, [videoRef])
 
   const prepareDevice = useCallback(async (): Promise<boolean> => {
     if (!hostId) {
@@ -1230,6 +1247,8 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
       videoOptimizeCleanupRef.current()
       videoOptimizeCleanupRef.current = null
     }
+    presentFpsTrackerRef.current?.stop()
+    presentFpsTrackerRef.current = null
 
     if (remoteAudioControllerRef.current) {
       remoteAudioControllerRef.current.dispose()
@@ -1836,8 +1855,13 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
             if (videoOptimizeCleanupRef.current) {
               videoOptimizeCleanupRef.current()
             }
+            presentFpsTrackerRef.current?.stop()
+            presentFpsTrackerRef.current = createPresentFpsTracker(video)
+            // 新视频轨：清空 jitter buffer 采样基线，避免跨轨假延迟
+            previousStatsRef.current = null
+            // 保守档：关闭 Safari playbackRate 追帧（present≈30 时加速只会加重卡顿）
             videoOptimizeCleanupRef.current = optimizeVideoForLowLatency(video, {
-              enablePlaybackRateCatchUp: safariLike,
+              enablePlaybackRateCatchUp: false,
               muteVideo: !useInlineAudioOnVideo,
             })
             if (useInlineAudioOnVideo) {
@@ -1847,17 +1871,9 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
 
             video.playbackRate = 1.0
             video.defaultPlaybackRate = 1.0
-            const videoAny = video as any
-            if (typeof videoAny?.latencyHint !== 'undefined') {
-              try {
-                videoAny.latencyHint = 'interactive'
-                console.log('✅ 视频 latencyHint 已设置为 interactive')
-              } catch (latencyError) {
-                console.warn('⚠️ 设置视频 latencyHint 失败:', latencyError)
-              }
-            }
+            // 不再强制 latencyHint=interactive；交给浏览器默认，避免过度低延迟路径
 
-            console.log('✅ 视频轨道已连接，已优化低延迟播放', { safariLike, useInlineAudioOnVideo })
+            console.log('✅ 视频轨道已连接（保守延迟策略）', { safariLike, useInlineAudioOnVideo })
           }
 
           if (event.track.kind === 'audio' && receivedTracks.audio) {
@@ -3122,7 +3138,64 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
       return
     }
 
-    let previous: { framesDecoded: number; bytesReceived: number; at: number } | null = null
+    let previous: {
+      framesDecoded: number
+      bytesReceived: number
+      jitterBufferDelay: number | null
+      jitterBufferEmittedCount: number | null
+      videoSsrc: number | null
+      at: number
+    } | null = null
+
+    const onWaiting = () => {
+      videoWaitingRef.current = true
+      waitingEventCountRef.current += 1
+    }
+    const onPlaying = () => {
+      videoWaitingRef.current = false
+    }
+    const bindVideoPlaybackEvents = (video: HTMLVideoElement | null) => {
+      if (!video) return () => {}
+      video.addEventListener('waiting', onWaiting)
+      video.addEventListener('stalled', onWaiting)
+      video.addEventListener('playing', onPlaying)
+      video.addEventListener('canplay', onPlaying)
+      return () => {
+        video.removeEventListener('waiting', onWaiting)
+        video.removeEventListener('stalled', onWaiting)
+        video.removeEventListener('playing', onPlaying)
+        video.removeEventListener('canplay', onPlaying)
+      }
+    }
+    let unbindVideo = bindVideoPlaybackEvents(videoRef.current)
+    const rebindTimer = window.setInterval(() => {
+      // 重建/换轨后 video 元素可能还是同一个，但确保监听仍在
+      unbindVideo()
+      unbindVideo = bindVideoPlaybackEvents(videoRef.current)
+    }, 5000)
+
+    const readVideoReceiverHints = (pc: RTCPeerConnection) => {
+      let jitterBufferTargetMs: number | null = null
+      let playoutDelayHintMs: number | null = null
+      try {
+        for (const receiver of pc.getReceivers()) {
+          if (receiver.track?.kind !== 'video') continue
+          const anyReceiver = receiver as any
+          if (typeof anyReceiver.jitterBufferTarget === 'number') {
+            jitterBufferTargetMs = anyReceiver.jitterBufferTarget
+          }
+          if (typeof anyReceiver.playoutDelayHint === 'number') {
+            playoutDelayHintMs = anyReceiver.playoutDelayHint * 1000
+          } else if (typeof anyReceiver.jitterBufferDelayHint === 'number') {
+            playoutDelayHintMs = anyReceiver.jitterBufferDelayHint * 1000
+          }
+          break
+        }
+      } catch {
+        // ignore
+      }
+      return { jitterBufferTargetMs, playoutDelayHintMs }
+    }
 
     const report = async () => {
       const pc = peerConnectionRef.current
@@ -3150,8 +3223,21 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
         const now = performance.now()
         const framesDecoded = inbound.framesDecoded ?? 0
         const bytesReceived = inbound.bytesReceived ?? 0
+        const videoSsrc = typeof inbound.ssrc === 'number' ? inbound.ssrc : null
+        const jitterBufferDelay =
+          typeof inbound.jitterBufferDelay === 'number' ? inbound.jitterBufferDelay : null
+        const jitterBufferEmittedCount =
+          typeof inbound.jitterBufferEmittedCount === 'number'
+            ? inbound.jitterBufferEmittedCount
+            : null
+        const rtpJitterMs = typeof inbound.jitter === 'number' ? inbound.jitter * 1000 : null
+        const video = videoRef.current
+        const waitingEventCount = waitingEventCountRef.current
+        waitingEventCountRef.current = 0
+
         let decodeFps: number | null = null
         let bitrateKbps: number | null = null
+
         if (previous) {
           const seconds = (now - previous.at) / 1000
           if (seconds > 0) {
@@ -3159,9 +3245,36 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
             bitrateKbps = ((bytesReceived - previous.bytesReceived) * 8) / seconds / 1000
           }
         }
-        previous = { framesDecoded, bytesReceived, at: now }
 
-        const emitted = inbound.jitterBufferEmittedCount ?? 0
+        const previousForJitter =
+          previous &&
+          (previous.videoSsrc == null || videoSsrc == null || previous.videoSsrc === videoSsrc)
+            ? {
+                delay: previous.jitterBufferDelay,
+                emitted: previous.jitterBufferEmittedCount,
+              }
+            : null
+
+        const jitterResult = computeJitterBufferIntervalAvgMs(
+          { delay: jitterBufferDelay, emitted: jitterBufferEmittedCount },
+          previousForJitter
+        )
+
+        previous = {
+          framesDecoded,
+          bytesReceived,
+          jitterBufferDelay: jitterResult.nextBaseline.delay,
+          jitterBufferEmittedCount: jitterResult.nextBaseline.emitted,
+          videoSsrc,
+          at: now,
+        }
+
+        // 固定 100ms：不再根据 freeze/JB 自适应改 target
+        const reportedTargetMs = 100
+        const hints = readVideoReceiverHints(pc)
+        const jitterBufferTargetMs = hints.jitterBufferTargetMs ?? reportedTargetMs
+        const playoutDelayHintMs = hints.playoutDelayHintMs ?? reportedTargetMs
+
         const stats: ClientVideoStats = {
           packetsReceived: inbound.packetsReceived ?? null,
           packetsLost: inbound.packetsLost ?? null,
@@ -3176,7 +3289,16 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
           totalFreezesDuration: inbound.totalFreezesDuration ?? null,
           decodeFps,
           bitrateKbps,
-          jitterBufferDelayMs: emitted > 0 ? ((inbound.jitterBufferDelay ?? 0) / emitted) * 1000 : null,
+          jitterBufferDelayMs: jitterResult.avgMs,
+          rtpJitterMs,
+          presentFps: presentFpsTrackerRef.current?.getFps() ?? null,
+          jitterBufferTargetMs,
+          playoutDelayHintMs,
+          videoWaiting: videoWaitingRef.current,
+          waitingEventCount,
+          documentHidden: typeof document !== 'undefined' ? document.hidden : null,
+          videoReadyState: video ? video.readyState : null,
+          videoPaused: video ? video.paused : null,
           frameWidth: inbound.frameWidth ?? null,
           frameHeight: inbound.frameHeight ?? null,
           decoderImplementation: inbound.decoderImplementation ?? null,
@@ -3190,8 +3312,12 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
     }
 
     const intervalId = window.setInterval(() => void report(), 2000)
-    return () => window.clearInterval(intervalId)
-  }, [isConnected, resolveWebrtcSessionId])
+    return () => {
+      window.clearInterval(intervalId)
+      window.clearInterval(rebindTimer)
+      unbindVideo()
+    }
+  }, [isConnected, resolveWebrtcSessionId, videoRef])
 
   useEffect(() => {
     isStatsEnabledRef.current = isStatsEnabled

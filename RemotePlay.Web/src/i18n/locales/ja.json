@@ -588,7 +588,9 @@
         "resolution": "解像度",
         "latency": "ネットワークRTT",
         "jitterBuffer": "ジッターバッファ",
-        "fps": "フレームレート",
+        "rtpJitter": "RTPジッター",
+        "fps": "デコードFPS",
+        "presentFps": "表示FPS",
         "duration": "時間"
       },
       "units": {

@@ -1,5 +1,6 @@
 using RemotePlay.Models.PlayStation;
 using RemotePlay.Services.Streaming.Receiver;
+using RemotePlay.Services.Streaming.Diagnostics;
 using RemotePlay.Services.Statistics;
 using RemotePlay.Contracts.Services;
 using RemotePlay.Models.Configuration;
@@ -28,6 +29,7 @@ namespace RemotePlay.Services.WebRTC
         private readonly ILoggerFactory _loggerFactory;
         private readonly ConcurrentDictionary<string, WebRTCSession> _sessions;
         private readonly LatencyStatisticsService? _latencyStats;
+        private readonly IStreamingDiagnosticsCaptureService? _diagnosticsCapture;
         private readonly IControllerService? _controllerService;
         private readonly IStreamingService? _streamingService;
         private readonly WebRTCConfig _config;
@@ -43,11 +45,13 @@ namespace RemotePlay.Services.WebRTC
             IControllerService? controllerService = null,
             IStreamingService? streamingService = null,
             IOptions<WebRTCConfig>? webrtcOptions = null,
-            IServiceProvider? serviceProvider = null)
+            IServiceProvider? serviceProvider = null,
+            IStreamingDiagnosticsCaptureService? diagnosticsCapture = null)
         {
             _logger = logger;
             _loggerFactory = loggerFactory;
             _latencyStats = latencyStats;
+            _diagnosticsCapture = diagnosticsCapture;
             _controllerService = controllerService;
             _streamingService = streamingService;
             _sessions = new ConcurrentDictionary<string, WebRTCSession>();
@@ -148,7 +152,8 @@ namespace RemotePlay.Services.WebRTC
                     peerConnection,
                     _loggerFactory.CreateLogger<WebRTCReceiver>(),
                     _latencyStats,
-                    preferredVideoCodec
+                    preferredVideoCodec,
+                    _diagnosticsCapture
                 );
                 
                 if (keepaliveDataChannel != null)

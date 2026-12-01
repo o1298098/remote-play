@@ -15,6 +15,7 @@ using RemotePlay.Models.Configuration;
 using RemotePlay.Models.Context;
 using RemotePlay.Services.Streaming.AV;
 using RemotePlay.Services.Streaming;
+using RemotePlay.Services.Streaming.Diagnostics;
 
 namespace RemotePlay.Controllers
 {
@@ -29,17 +30,20 @@ namespace RemotePlay.Controllers
         private readonly IStreamingService _streamingService;
         private readonly IOptions<WebRTCConfig> _webRtcConfig;
         private readonly RPContext _context;
+        private readonly IStreamingDiagnosticsCaptureService _diagnosticsCapture;
         private readonly ILogger<StreamingController> _logger;
 
         public StreamingController(
             IStreamingService streamingService,
             IOptions<WebRTCConfig> webRtcConfig,
             RPContext context,
+            IStreamingDiagnosticsCaptureService diagnosticsCapture,
             ILogger<StreamingController> logger)
         {
             _streamingService = streamingService;
             _webRtcConfig = webRtcConfig;
             _context = context;
+            _diagnosticsCapture = diagnosticsCapture;
             _logger = logger;
         }
 
@@ -771,6 +775,102 @@ namespace RemotePlay.Controllers
                 return null;
             }
         }
+
+        /// <summary>
+        /// 获取串流诊断自动采集开关状态
+        /// </summary>
+        [Authorize]
+        [HttpGet("diagnostics/capture")]
+        public ActionResult GetDiagnosticsCaptureStatus()
+        {
+            return Ok(new ApiSuccessResponse<DiagnosticsCaptureStatus>
+            {
+                Success = true,
+                Data = _diagnosticsCapture.GetStatus()
+            });
+        }
+
+        /// <summary>
+        /// 开启/关闭串流诊断自动采集（持久化到 Settings，立即生效）
+        /// </summary>
+        [Authorize]
+        [HttpPut("diagnostics/capture")]
+        public async Task<ActionResult> SetDiagnosticsCapture(
+            [FromBody] DiagnosticsCaptureToggleRequest request,
+            CancellationToken cancellationToken)
+        {
+            if (request == null)
+            {
+                return BadRequest(new ApiErrorResponse
+                {
+                    Success = false,
+                    ErrorMessage = "请求体不能为空",
+                    ErrorCode = ErrorCode.InvalidRequest
+                });
+            }
+
+            await _diagnosticsCapture.SetEnabledAsync(request.Enabled, cancellationToken);
+            return Ok(new ApiSuccessResponse<DiagnosticsCaptureStatus>
+            {
+                Success = true,
+                Data = _diagnosticsCapture.GetStatus(),
+                Message = request.Enabled ? "诊断采集已开启" : "诊断采集已关闭"
+            });
+        }
+
+        /// <summary>
+        /// 查询诊断采样（默认最近 15 分钟）
+        /// </summary>
+        [Authorize]
+        [HttpGet("diagnostics/samples")]
+        public async Task<ActionResult> GetDiagnosticsSamples(
+            [FromQuery] string? sessionId,
+            [FromQuery] string? source,
+            [FromQuery] DateTime? from,
+            [FromQuery] DateTime? to,
+            [FromQuery] int take = 500,
+            CancellationToken cancellationToken = default)
+        {
+            take = Math.Clamp(take, 1, 5000);
+            var fromUtc = (from ?? DateTime.UtcNow.AddMinutes(-15)).ToUniversalTime();
+            var toUtc = (to ?? DateTime.UtcNow).ToUniversalTime();
+
+            var query = _context.StreamingDiagnosticsSamples.AsNoTracking()
+                .Where(x => x.CapturedAt >= fromUtc && x.CapturedAt <= toUtc);
+
+            if (!string.IsNullOrWhiteSpace(sessionId))
+            {
+                query = query.Where(x => x.SessionId == sessionId);
+            }
+
+            if (!string.IsNullOrWhiteSpace(source))
+            {
+                var normalized = source.Trim().ToLowerInvariant();
+                query = query.Where(x => x.Source == normalized);
+            }
+
+            var samples = await query
+                .OrderBy(x => x.CapturedAt)
+                .Take(take)
+                .ToListAsync(cancellationToken);
+
+            return Ok(new ApiSuccessResponse<object>
+            {
+                Success = true,
+                Data = new
+                {
+                    from = fromUtc,
+                    to = toUtc,
+                    count = samples.Count,
+                    samples
+                }
+            });
+        }
+    }
+
+    public class DiagnosticsCaptureToggleRequest
+    {
+        public bool Enabled { get; set; }
     }
 
     public class StreamHealthDto

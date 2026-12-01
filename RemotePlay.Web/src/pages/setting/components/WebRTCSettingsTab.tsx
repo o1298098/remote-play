@@ -6,7 +6,11 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 import { Label } from '@/components/ui/label'
 import { Input } from '@/components/ui/input'
 import { Save, Settings } from 'lucide-react'
-import { streamingService, type WebRTCConfig } from '@/service/streaming.service'
+import {
+  streamingService,
+  type DiagnosticsCaptureStatus,
+  type WebRTCConfig,
+} from '@/service/streaming.service'
 
 export default function WebRTCSettingsTab() {
   const { t } = useTranslation()
@@ -18,6 +22,8 @@ export default function WebRTCSettingsTab() {
     turnServers: [],
     forceUseTurn: false,
   })
+  const [diagnosticsCapture, setDiagnosticsCapture] = useState<DiagnosticsCaptureStatus | null>(null)
+  const [isDiagnosticsToggling, setIsDiagnosticsToggling] = useState(false)
   const [isLoading, setIsLoading] = useState(true)
   const [isSaving, setIsSaving] = useState(false)
 
@@ -28,15 +34,21 @@ export default function WebRTCSettingsTab() {
   const loadConfig = async () => {
     try {
       setIsLoading(true)
-      const response = await streamingService.getWebRTCConfig()
-      if (response.success && response.data) {
+      const [configResponse, diagnosticsResponse] = await Promise.all([
+        streamingService.getWebRTCConfig(),
+        streamingService.getDiagnosticsCaptureStatus(),
+      ])
+      if (configResponse.success && configResponse.data) {
         setConfig({
-          publicIp: response.data.publicIp || '',
-          icePortMin: response.data.icePortMin ?? null,
-          icePortMax: response.data.icePortMax ?? null,
-          turnServers: response.data.turnServers || [],
-          forceUseTurn: response.data.forceUseTurn ?? false,
+          publicIp: configResponse.data.publicIp || '',
+          icePortMin: configResponse.data.icePortMin ?? null,
+          icePortMax: configResponse.data.icePortMax ?? null,
+          turnServers: configResponse.data.turnServers || [],
+          forceUseTurn: configResponse.data.forceUseTurn ?? false,
         })
+      }
+      if (diagnosticsResponse.success && diagnosticsResponse.data) {
+        setDiagnosticsCapture(diagnosticsResponse.data)
       }
     } catch (error) {
       console.error('加载 WebRTC 配置失败:', error)
@@ -47,6 +59,45 @@ export default function WebRTCSettingsTab() {
       })
     } finally {
       setIsLoading(false)
+    }
+  }
+
+  const handleDiagnosticsCaptureToggle = async (enabled: boolean) => {
+    const previous = diagnosticsCapture
+    setDiagnosticsCapture((prev) => (prev ? { ...prev, enabled } : { 
+      enabled,
+      sampleIntervalSeconds: 5,
+      retentionDays: 7,
+      bufferedSamples: 0,
+      writtenSamples: 0,
+    }))
+    try {
+      setIsDiagnosticsToggling(true)
+      const response = await streamingService.setDiagnosticsCaptureEnabled(enabled)
+      if (response.success && response.data) {
+        setDiagnosticsCapture(response.data)
+        toast({
+          title: enabled
+            ? t('devices.settings.webrtc.diagnosticsCaptureEnabled')
+            : t('devices.settings.webrtc.diagnosticsCaptureDisabled'),
+          description: t('devices.settings.webrtc.diagnosticsCaptureHint'),
+        })
+      } else {
+        throw new Error(response.errorMessage || t('devices.settings.webrtc.diagnosticsCaptureFailed'))
+      }
+    } catch (error) {
+      setDiagnosticsCapture(previous)
+      console.error('切换诊断采集失败:', error)
+      toast({
+        title: t('devices.settings.webrtc.diagnosticsCaptureFailed'),
+        description:
+          error instanceof Error
+            ? error.message
+            : t('devices.settings.webrtc.diagnosticsCaptureFailedDescription'),
+        variant: 'destructive',
+      })
+    } finally {
+      setIsDiagnosticsToggling(false)
     }
   }
 
@@ -209,6 +260,33 @@ export default function WebRTCSettingsTab() {
               checked={config.forceUseTurn ?? false}
               onChange={(e) => setConfig({ ...config, forceUseTurn: e.target.checked })}
               className="h-4 w-4 rounded border-gray-300 text-blue-600 focus:ring-blue-500"
+            />
+          </div>
+
+          <div className="flex items-center justify-between pt-4 border-t">
+            <div className="space-y-0.5 pr-4">
+              <Label htmlFor="diagnosticsCapture" className="text-base">
+                {t('devices.settings.webrtc.diagnosticsCapture')}
+              </Label>
+              <p className="text-xs text-gray-500 dark:text-gray-400">
+                {t('devices.settings.webrtc.diagnosticsCaptureHint')}
+              </p>
+              {diagnosticsCapture?.enabled && (
+                <p className="text-xs text-emerald-600 dark:text-emerald-400 mt-1">
+                  {t('devices.settings.webrtc.diagnosticsCaptureStatus', {
+                    written: diagnosticsCapture.writtenSamples ?? 0,
+                    retention: diagnosticsCapture.retentionDays ?? 7,
+                  })}
+                </p>
+              )}
+            </div>
+            <input
+              id="diagnosticsCapture"
+              type="checkbox"
+              checked={diagnosticsCapture?.enabled ?? false}
+              disabled={isDiagnosticsToggling || isSaving}
+              onChange={(e) => void handleDiagnosticsCaptureToggle(e.target.checked)}
+              className="h-4 w-4 rounded border-gray-300 text-blue-600 focus:ring-blue-500 disabled:opacity-50"
             />
           </div>
 

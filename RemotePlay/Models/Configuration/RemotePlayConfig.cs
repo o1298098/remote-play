@@ -21,6 +21,21 @@ namespace RemotePlay.Models.Configuration
         /// 不受 PacketLossReportedMax 限制；设为 0 则不把浏览器段丢包报给主机
         /// </summary>
         public double BrowserPacketLossReportedMax { get; set; } = 0.1;
+
+        /// <summary>串流诊断自动采集（可运行时开关覆盖）</summary>
+        public DiagnosticsCaptureConfig DiagnosticsCapture { get; set; } = new();
+    }
+
+    public class DiagnosticsCaptureConfig
+    {
+        /// <summary>默认是否开启；运行时开关会写入 Settings 并覆盖此值</summary>
+        public bool Enabled { get; set; } = false;
+
+        /// <summary>服务端发送侧采样窗口（秒），与 VideoPipeline 诊断窗口对齐</summary>
+        public int SampleIntervalSeconds { get; set; } = 5;
+
+        /// <summary>采样保留天数</summary>
+        public int RetentionDays { get; set; } = 7;
     }
 
     public class DiscoveryConfig

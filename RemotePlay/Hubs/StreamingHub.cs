@@ -3,6 +3,7 @@ using RemotePlay.Contracts.Services;
 using RemotePlay.Models.WebRTC;
 using RemotePlay.Services.WebRTC;
 using RemotePlay.Services.Streaming;
+using RemotePlay.Services.Streaming.Diagnostics;
 using System.Security.Claims;
 
 namespace RemotePlay.Hubs
@@ -15,15 +16,18 @@ namespace RemotePlay.Hubs
         private const string UserGroupPrefix = "user:";
         private readonly WebRTCSignalingService _signalingService;
         private readonly IStreamingService _streamingService;
+        private readonly IStreamingDiagnosticsCaptureService _diagnosticsCapture;
         private readonly ILogger<StreamingHub> _logger;
 
         public StreamingHub(
             WebRTCSignalingService signalingService,
             IStreamingService streamingService,
+            IStreamingDiagnosticsCaptureService diagnosticsCapture,
             ILogger<StreamingHub> logger)
         {
             _signalingService = signalingService;
             _streamingService = streamingService;
+            _diagnosticsCapture = diagnosticsCapture;
             _logger = logger;
         }
 
@@ -115,19 +119,36 @@ namespace RemotePlay.Hubs
         /// </summary>
         public Task ReportClientStats(string sessionId, ClientVideoStats stats)
         {
-            if (stats == null || !_logger.IsEnabled(LogLevel.Debug))
+            if (stats == null)
             {
                 return Task.CompletedTask;
             }
 
+            if (!string.IsNullOrWhiteSpace(sessionId))
+            {
+                _diagnosticsCapture.RecordClientSample(sessionId, stats);
+            }
+
+            // 采集开启时减少控制台噪音：数据已入队落库
+            if (_diagnosticsCapture.IsEnabled)
+            {
+                return Task.CompletedTask;
+            }
+
+            // jitterBuffer=区间平均等待；rtpJitter=到达抖动；presentFps=RVFC 呈现帧率
             _logger.LogDebug(
                 "Browser video stats [{Session}]: state={State} packetsRecv={PacketsReceived} packetsLost={PacketsLost} framesRecv={FramesReceived} decoded={FramesDecoded} " +
                 "keyFramesDecoded={KeyFramesDecoded} dropped={FramesDropped} PLI={Pli} FIR={Fir} NACK={Nack} freezes={FreezeCount}x/{FreezeSeconds:F1}s " +
-                "decodeFps={DecodeFps:F1} bitrate={Kbps:F0}kbps jitterBuffer={JitterBufferMs:F0}ms decoder={Decoder} codec={Codec} resolution={Width}x{Height}",
+                "decodeFps={DecodeFps:F1} presentFps={PresentFps:F1} bitrate={Kbps:F0}kbps jitterBuffer={JitterBufferMs:F0}ms rtpJitter={RtpJitterMs:F1}ms " +
+                "jbTarget={JitterBufferTargetMs:F0}ms playoutHint={PlayoutDelayHintMs:F0}ms waiting={VideoWaiting}/{WaitingEvents} hidden={Hidden} paused={Paused} readyState={ReadyState} " +
+                "decoder={Decoder} codec={Codec} resolution={Width}x{Height}",
                 sessionId.Length > 8 ? sessionId[..8] : sessionId,
                 stats.ConnectionState, stats.PacketsReceived, stats.PacketsLost, stats.FramesReceived, stats.FramesDecoded,
                 stats.KeyFramesDecoded, stats.FramesDropped, stats.PliCount, stats.FirCount, stats.NackCount,
-                stats.FreezeCount, stats.TotalFreezesDuration, stats.DecodeFps, stats.BitrateKbps, stats.JitterBufferDelayMs,
+                stats.FreezeCount, stats.TotalFreezesDuration, stats.DecodeFps, stats.PresentFps, stats.BitrateKbps,
+                stats.JitterBufferDelayMs, stats.RtpJitterMs,
+                stats.JitterBufferTargetMs, stats.PlayoutDelayHintMs, stats.VideoWaiting, stats.WaitingEventCount,
+                stats.DocumentHidden, stats.VideoPaused, stats.VideoReadyState,
                 stats.DecoderImplementation, stats.Codec, stats.FrameWidth, stats.FrameHeight);
 
             return Task.CompletedTask;
