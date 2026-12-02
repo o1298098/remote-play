@@ -46,16 +46,21 @@ interface ConnectOptions {
   reuseRemotePlaySessionId?: string
 }
 
-// Chrome 在 macOS 上的 H265 硬件解码器偶尔会卡死：帧一直在收到，解码帧数却不再增长，
-// 关键帧也救不回来，只有换一个新连接（新解码器）才能恢复。
-// 只在"收到的帧在增加、解码帧数完全不动"持续一段时间时才重建，网络中断或主机暂停不算
-/** 有流量但无新解码帧：先要关键帧（软恢复） */
-const DECODER_KEYFRAME_STALL_MS = 1500
-/** 软恢复多次仍无效再重建（给 wait-IDR + reset 留足时间） */
-const WEBRTC_REBUILD_STALL_MS = 10000
-const WEBRTC_REBUILD_MIN_BYTES_RECEIVED = 80_000 // ~0.6Mbps * 1s，证明码流还在
+// 解码器卡死恢复（常见于 Chrome + macOS H.265）：仍有入站流量，但 framesDecoded 长时间不涨。
+// 分级处理，避免短暂卡顿就连环 ForceReset；网络中断 / 主机暂停（无流量）不触发。
+/** 停滞达到该时长 → 先请求关键帧 */
+const DECODER_KEYFRAME_STALL_MS = 3000
+/** 仍无解码进展 → 再 ForceReset ReorderQueue */
+const DECODER_SOFT_RESET_STALL_MS = 5500
+/** ForceReset 最短间隔，避免短时间连环重置 */
+const DECODER_SOFT_RESET_COOLDOWN_MS = 10000
+/** 软恢复仍无效 → 重建 WebRTC（换解码器） */
+const WEBRTC_REBUILD_STALL_MS = 12000
+/** 重建前要求累计收到的字节数，确认码流仍在 */
+const WEBRTC_REBUILD_MIN_BYTES_RECEIVED = 80_000 // ≈0.6Mbps·1s
+/** 重建 WebRTC 冷却 */
 const WEBRTC_REBUILD_COOLDOWN_MS = 45000
-/** PS5 从待机唤醒到可发现就绪可能较慢，给足等待时间 */
+/** PS5 唤醒到可发现的最长等待 */
 const DEVICE_READY_TIMEOUT_MS = 90000
 const DEVICE_READY_CHECK_INTERVAL_MS = 1000
 
@@ -225,6 +230,7 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
     bytes: number
     decodedAt: number
     lastKeyframeAt: number
+    lastSoftResetAt: number
   } | null>(null)
   const rebuildInFlightRef = useRef(false)
   const lastRebuildAtRef = useRef(0)
@@ -2920,6 +2926,7 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
             bytes,
             decodedAt: now,
             lastKeyframeAt: watch?.lastKeyframeAt ?? 0,
+            lastSoftResetAt: watch?.lastSoftResetAt ?? 0,
           }
           setIsStalling(false)
           return
@@ -2930,25 +2937,40 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
         const framesArrived = Math.max(0, received - watch.received)
         const trafficAlive = bytesArrived >= 20_000 || framesArrived >= 15
 
-        // 有流量、无新解码：软恢复 = 停发断链 P 帧 + 重置重排 + 要 IDR（单靠 keyframe 不够）
+        // 有流量、无新解码：分级恢复，避免 1.5s/2s 就连环 ForceReset
         if (stalledMs >= DECODER_KEYFRAME_STALL_MS && trafficAlive) {
           setIsStalling(true)
           const videoEl = videoRef.current
           if (videoEl?.paused) {
             void videoEl.play().catch(() => undefined)
           }
+
+          // 1) 先要关键帧
           if (now - watch.lastKeyframeAt >= KEYFRAME_REQUEST_COOLDOWN_MS) {
             decoderWatchRef.current = { ...watch, lastKeyframeAt: now }
-            console.warn('⚠️ 检测到有流量但无解码帧，执行软恢复（wait-IDR + reset）', {
+            console.warn('⚠️ 有流量无解码，先请求关键帧', {
               stalledMs,
               bytesArrived,
               framesArrived,
             })
-            void forceResetReorderQueueRef.current?.({ silent: true }).then((ok) => {
-              if (!ok) {
-                requestKeyframe('bytes-without-decode-fallback')
-              }
+            requestKeyframe('bytes-without-decode')
+          }
+
+          // 2) 仍卡住再 ForceReset（更长门限 + 独立冷却）
+          if (
+            stalledMs >= DECODER_SOFT_RESET_STALL_MS &&
+            now - watch.lastSoftResetAt >= DECODER_SOFT_RESET_COOLDOWN_MS
+          ) {
+            decoderWatchRef.current = {
+              ...decoderWatchRef.current!,
+              lastSoftResetAt: now,
+            }
+            console.warn('⚠️ 关键帧后仍无解码，执行 ReorderQueue 软重置', {
+              stalledMs,
+              bytesArrived,
+              framesArrived,
             })
+            void forceResetReorderQueueRef.current?.({ silent: true })
           }
         }
 
