@@ -336,6 +336,22 @@
         "diagnosticsCaptureFailed": "切換診斷採集失敗",
         "diagnosticsCaptureFailedDescription": "無法更新診斷採集開關",
         "diagnosticsCaptureStatus": "已寫入 {{written}} 筆，保留 {{retention}} 天",
+        "jitterBufferTitle": "Jitter Buffer 策略",
+        "jitterBufferHint": "控制瀏覽器播放緩衝目標；儲存後對新串流工作階段生效。",
+        "jitterBufferMode": {
+          "fixed": "固定值",
+          "range": "固定範圍",
+          "adaptive": "自適應"
+        },
+        "jitterBufferModeHint": {
+          "fixed": "用戶端目標固定為該毫秒數；伺服器 playout-delay 自動包在其附近。",
+          "range": "伺服器按最小/最大包絡傳送；用戶端目標取最大值，不做自動升降。",
+          "adaptive": "在最小~最大之間依卡頓/抖動自動升降（Chromium 較有效；Safari 支援較弱）。"
+        },
+        "jitterBufferFixedMs": "固定目標（ms）",
+        "jitterBufferMinMs": "最小值（ms）",
+        "jitterBufferMaxMs": "最大值（ms）",
+        "jitterBufferInvalidRange": "最小值不能大於最大值",
         "save": "儲存設定",
         "saving": "儲存中...",
         "reset": "重設",

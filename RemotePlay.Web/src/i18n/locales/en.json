@@ -336,6 +336,22 @@
         "diagnosticsCaptureFailed": "Failed to toggle diagnostics capture",
         "diagnosticsCaptureFailedDescription": "Unable to update diagnostics capture setting",
         "diagnosticsCaptureStatus": "{{written}} samples written, retention {{retention}} days",
+        "jitterBufferTitle": "Jitter Buffer Policy",
+        "jitterBufferHint": "Controls the browser playout buffer target. Applies to new streaming sessions after save.",
+        "jitterBufferMode": {
+          "fixed": "Fixed value",
+          "range": "Fixed range",
+          "adaptive": "Adaptive"
+        },
+        "jitterBufferModeHint": {
+          "fixed": "Client target stays at this value; server playout-delay wraps around it.",
+          "range": "Server sends min/max playout-delay; client target uses max without auto-tuning.",
+          "adaptive": "Auto-raises/lowers between min and max based on freezes/jitter (best on Chromium; weaker on Safari)."
+        },
+        "jitterBufferFixedMs": "Fixed target (ms)",
+        "jitterBufferMinMs": "Minimum (ms)",
+        "jitterBufferMaxMs": "Maximum (ms)",
+        "jitterBufferInvalidRange": "Minimum cannot be greater than maximum",
         "save": "Save Configuration",
         "saving": "Saving...",
         "reset": "Reset",

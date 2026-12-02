@@ -30,6 +30,7 @@ namespace RemotePlay.Services.WebRTC
         private readonly ConcurrentDictionary<string, WebRTCSession> _sessions;
         private readonly LatencyStatisticsService? _latencyStats;
         private readonly IStreamingDiagnosticsCaptureService? _diagnosticsCapture;
+        private readonly IJitterBufferPreferenceService? _jitterBufferPreference;
         private readonly IControllerService? _controllerService;
         private readonly IStreamingService? _streamingService;
         private readonly WebRTCConfig _config;
@@ -46,12 +47,14 @@ namespace RemotePlay.Services.WebRTC
             IStreamingService? streamingService = null,
             IOptions<WebRTCConfig>? webrtcOptions = null,
             IServiceProvider? serviceProvider = null,
-            IStreamingDiagnosticsCaptureService? diagnosticsCapture = null)
+            IStreamingDiagnosticsCaptureService? diagnosticsCapture = null,
+            IJitterBufferPreferenceService? jitterBufferPreference = null)
         {
             _logger = logger;
             _loggerFactory = loggerFactory;
             _latencyStats = latencyStats;
             _diagnosticsCapture = diagnosticsCapture;
+            _jitterBufferPreference = jitterBufferPreference;
             _controllerService = controllerService;
             _streamingService = streamingService;
             _sessions = new ConcurrentDictionary<string, WebRTCSession>();
@@ -153,7 +156,8 @@ namespace RemotePlay.Services.WebRTC
                     _loggerFactory.CreateLogger<WebRTCReceiver>(),
                     _latencyStats,
                     preferredVideoCodec,
-                    _diagnosticsCapture
+                    _diagnosticsCapture,
+                    _jitterBufferPreference
                 );
                 
                 if (keepaliveDataChannel != null)

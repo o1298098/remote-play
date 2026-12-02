@@ -3,6 +3,12 @@ import { useTranslation } from 'react-i18next'
 import { useGamepadInput, useGamepad } from '@/hooks/use-gamepad'
 import { streamingService } from '@/service/streaming.service'
 import { streamingHubService, type ClientVideoStats } from '@/service/streaming-hub.service'
+import {
+  DEFAULT_JITTER_BUFFER_PREFERENCE,
+  normalizeJitterBufferPreference,
+  resolveFixedClientTargetMs,
+  type JitterBufferPreference,
+} from '@/utils/jitter-buffer-preference'
 import { controllerService } from '@/service/controller.service'
 import {
   applyControllerRumbleToGamepads,
@@ -24,9 +30,11 @@ import { apiRequest } from '@/service/api-client'
 import {
   catchUpVideoLatency,
   computeJitterBufferIntervalAvgMs,
+  createAdaptiveJitterTargetController,
   createPresentFpsTracker,
   optimizeSdpForLowLatency,
   optimizeVideoForLowLatency,
+  type AdaptiveJitterTargetController,
   type PresentFpsTracker,
 } from '@/utils/webrtc-optimization'
 import { isChromiumLike, isSafariLike } from '@/utils/browser'
@@ -212,6 +220,10 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
     videoSsrc: number | null
   } | null>(null)
   const presentFpsTrackerRef = useRef<PresentFpsTracker | null>(null)
+  const jitterBufferPreferenceRef = useRef<JitterBufferPreference>(DEFAULT_JITTER_BUFFER_PREFERENCE)
+  const adaptiveJitterTargetRef = useRef<AdaptiveJitterTargetController>(
+    createAdaptiveJitterTargetController({ initialMs: 120, minMs: 60, maxMs: 180 })
+  )
   /** 本采样间隔内 video waiting 次数；采样后清零 */
   const waitingEventCountRef = useRef(0)
   const videoWaitingRef = useRef(false)
@@ -599,10 +611,17 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
     ]
   )
 
+  const resolveConfiguredTargetMs = useCallback(() => {
+    const pref = jitterBufferPreferenceRef.current
+    if (pref.mode === 'adaptive') {
+      return adaptiveJitterTargetRef.current.getTargetMs()
+    }
+    return resolveFixedClientTargetMs(pref)
+  }, [])
+
   const applyReceiverLatencyHints = useCallback((receiver: RTCRtpReceiver, targetMs?: number) => {
     const anyReceiver = receiver as any
-    // 全浏览器固定 jbt（默认 100ms）。自适应在卡顿时会抬 target，实测反而加重卡顿。
-    const preferredTargetMs = targetMs ?? 100
+    const preferredTargetMs = targetMs ?? resolveConfiguredTargetMs()
     const preferredDelaySec = preferredTargetMs / 1000
     try {
       if ('playoutDelayHint' in anyReceiver) {
@@ -617,20 +636,40 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
     } catch (error) {
       console.warn('⚠️ 设置接收器延迟提示失败:', error)
     }
-  }, [])
+  }, [resolveConfiguredTargetMs])
 
   const reinforceLatencyHints = useCallback(
     (pc: RTCPeerConnection | null, targetMs?: number) => {
       if (!pc) return
       try {
-        const fixedTargetMs = targetMs ?? 100
-        pc.getReceivers().forEach((receiver) => applyReceiverLatencyHints(receiver, fixedTargetMs))
+        const nextTarget = targetMs ?? resolveConfiguredTargetMs()
+        pc.getReceivers().forEach((receiver) => applyReceiverLatencyHints(receiver, nextTarget))
       } catch (error) {
         console.warn('⚠️ 刷新接收器延迟提示失败:', error)
       }
     },
-    [applyReceiverLatencyHints]
+    [applyReceiverLatencyHints, resolveConfiguredTargetMs]
   )
+
+  const loadJitterBufferPreference = useCallback(async () => {
+    try {
+      const response = await streamingService.getJitterBufferPreference()
+      if (!response.success || !response.data) {
+        return
+      }
+      const pref = normalizeJitterBufferPreference(response.data)
+      jitterBufferPreferenceRef.current = pref
+      adaptiveJitterTargetRef.current = createAdaptiveJitterTargetController({
+        minMs: pref.minMs,
+        maxMs: pref.maxMs,
+        initialMs: Math.round((pref.minMs + pref.maxMs) / 2),
+      })
+      console.log('✅ 已加载 jitter buffer 偏好', pref)
+    } catch (error) {
+      console.warn('加载 jitter buffer 偏好失败，使用默认值', error)
+      jitterBufferPreferenceRef.current = DEFAULT_JITTER_BUFFER_PREFERENCE
+    }
+  }, [])
 
   const stopStickProcessing = useCallback(() => {
     if (stickIntervalRef.current !== null) {
@@ -1381,6 +1420,8 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
       remoteAudioControllerRef.current = createRemoteAudioController()
     }
     void remoteAudioControllerRef.current.unlock()
+    // 拉取最新 JB 策略（不阻塞后续；失败则沿用默认/上次缓存）
+    void loadJitterBufferPreference()
 
     // 重建模式：保留 PS5 会话和旧连接，新连接绑定到串流后再关闭旧连接
     const previousPeerConnection = isRebuild ? peerConnectionRef.current : null
@@ -2773,6 +2814,7 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
     isConnected,
     isConnecting,
     isLikelyLan,
+    loadJitterBufferPreference,
     prepareDevice,
     requestKeyframe,
     reinforceLatencyHints,
@@ -3291,8 +3333,22 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
           at: now,
         }
 
-        // 固定 100ms：不再根据 freeze/JB 自适应改 target
-        const reportedTargetMs = 100
+        const pref = jitterBufferPreferenceRef.current
+        let reportedTargetMs = resolveConfiguredTargetMs()
+        if (pref.mode === 'adaptive') {
+          const adapted = adaptiveJitterTargetRef.current.update({
+            jitterBufferMs: jitterResult.avgMs,
+            rtpJitterMs,
+            freezeCount: typeof inbound.freezeCount === 'number' ? inbound.freezeCount : null,
+            waitingEventCount,
+          })
+          reportedTargetMs = adapted.targetMs
+          if (adapted.changed) {
+            reinforceLatencyHints(pc, adapted.targetMs)
+            console.debug('自适应 jitterBufferTarget →', adapted.targetMs, 'ms')
+          }
+        }
+
         const hints = readVideoReceiverHints(pc)
         const jitterBufferTargetMs = hints.jitterBufferTargetMs ?? reportedTargetMs
         const playoutDelayHintMs = hints.playoutDelayHintMs ?? reportedTargetMs
@@ -3339,7 +3395,7 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
       window.clearInterval(rebindTimer)
       unbindVideo()
     }
-  }, [isConnected, resolveWebrtcSessionId, videoRef])
+  }, [isConnected, reinforceLatencyHints, resolveConfiguredTargetMs, resolveWebrtcSessionId, videoRef])
 
   useEffect(() => {
     isStatsEnabledRef.current = isStatsEnabled

@@ -336,6 +336,22 @@
         "diagnosticsCaptureFailed": "切换诊断采集失败",
         "diagnosticsCaptureFailedDescription": "无法更新诊断采集开关",
         "diagnosticsCaptureStatus": "已写入 {{written}} 条，保留 {{retention}} 天",
+        "jitterBufferTitle": "Jitter Buffer 策略",
+        "jitterBufferHint": "控制浏览器播放缓冲目标；保存后对新串流会话生效。",
+        "jitterBufferMode": {
+          "fixed": "固定值",
+          "range": "固定范围",
+          "adaptive": "自适应"
+        },
+        "jitterBufferModeHint": {
+          "fixed": "客户端目标固定为该毫秒数；服务端 playout-delay 自动包在其附近。",
+          "range": "服务端按最小/最大包络发送；客户端目标取最大值，不做自动升降。",
+          "adaptive": "在最小~最大之间按卡顿/抖动自动升降（Chromium 更有效；Safari 支持较弱）。"
+        },
+        "jitterBufferFixedMs": "固定目标（ms）",
+        "jitterBufferMinMs": "最小值（ms）",
+        "jitterBufferMaxMs": "最大值（ms）",
+        "jitterBufferInvalidRange": "最小值不能大于最大值",
         "save": "保存配置",
         "saving": "保存中...",
         "reset": "重置",

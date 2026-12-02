@@ -31,6 +31,7 @@ namespace RemotePlay.Controllers
         private readonly IOptions<WebRTCConfig> _webRtcConfig;
         private readonly RPContext _context;
         private readonly IStreamingDiagnosticsCaptureService _diagnosticsCapture;
+        private readonly RemotePlay.Services.WebRTC.IJitterBufferPreferenceService _jitterBufferPreference;
         private readonly ILogger<StreamingController> _logger;
 
         public StreamingController(
@@ -38,12 +39,14 @@ namespace RemotePlay.Controllers
             IOptions<WebRTCConfig> webRtcConfig,
             RPContext context,
             IStreamingDiagnosticsCaptureService diagnosticsCapture,
+            RemotePlay.Services.WebRTC.IJitterBufferPreferenceService jitterBufferPreference,
             ILogger<StreamingController> logger)
         {
             _streamingService = streamingService;
             _webRtcConfig = webRtcConfig;
             _context = context;
             _diagnosticsCapture = diagnosticsCapture;
+            _jitterBufferPreference = jitterBufferPreference;
             _logger = logger;
         }
 
@@ -774,6 +777,49 @@ namespace RemotePlay.Controllers
                 _logger.LogError(ex, "❌ Failed to parse WebRTC config JSON object");
                 return null;
             }
+        }
+
+        /// <summary>
+        /// 获取 jitter buffer / playout-delay 偏好
+        /// </summary>
+        [Authorize]
+        [HttpGet("webrtc/jitter-buffer")]
+        public async Task<ActionResult> GetJitterBufferPreference(CancellationToken cancellationToken)
+        {
+            var data = await _jitterBufferPreference.GetAsync(cancellationToken);
+            return Ok(new ApiSuccessResponse<Models.WebRTC.JitterBufferPreference>
+            {
+                Success = true,
+                Data = data
+            });
+        }
+
+        /// <summary>
+        /// 保存 jitter buffer / playout-delay 偏好（立即生效于新会话）
+        /// </summary>
+        [Authorize]
+        [HttpPut("webrtc/jitter-buffer")]
+        public async Task<ActionResult> SetJitterBufferPreference(
+            [FromBody] Models.WebRTC.JitterBufferPreference request,
+            CancellationToken cancellationToken)
+        {
+            if (request == null)
+            {
+                return BadRequest(new ApiErrorResponse
+                {
+                    Success = false,
+                    ErrorMessage = "请求体不能为空",
+                    ErrorCode = ErrorCode.InvalidRequest
+                });
+            }
+
+            var data = await _jitterBufferPreference.SetAsync(request, cancellationToken);
+            return Ok(new ApiSuccessResponse<Models.WebRTC.JitterBufferPreference>
+            {
+                Success = true,
+                Data = data,
+                Message = "Jitter buffer 偏好已保存"
+            });
         }
 
         /// <summary>

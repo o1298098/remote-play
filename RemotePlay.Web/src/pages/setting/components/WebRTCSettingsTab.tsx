@@ -11,6 +11,12 @@ import {
   type DiagnosticsCaptureStatus,
   type WebRTCConfig,
 } from '@/service/streaming.service'
+import {
+  DEFAULT_JITTER_BUFFER_PREFERENCE,
+  normalizeJitterBufferPreference,
+  type JitterBufferMode,
+  type JitterBufferPreference,
+} from '@/utils/jitter-buffer-preference'
 
 export default function WebRTCSettingsTab() {
   const { t } = useTranslation()
@@ -23,6 +29,7 @@ export default function WebRTCSettingsTab() {
     forceUseTurn: false,
   })
   const [diagnosticsCapture, setDiagnosticsCapture] = useState<DiagnosticsCaptureStatus | null>(null)
+  const [jitterBuffer, setJitterBuffer] = useState<JitterBufferPreference>(DEFAULT_JITTER_BUFFER_PREFERENCE)
   const [isDiagnosticsToggling, setIsDiagnosticsToggling] = useState(false)
   const [isLoading, setIsLoading] = useState(true)
   const [isSaving, setIsSaving] = useState(false)
@@ -34,9 +41,10 @@ export default function WebRTCSettingsTab() {
   const loadConfig = async () => {
     try {
       setIsLoading(true)
-      const [configResponse, diagnosticsResponse] = await Promise.all([
+      const [configResponse, diagnosticsResponse, jitterResponse] = await Promise.all([
         streamingService.getWebRTCConfig(),
         streamingService.getDiagnosticsCaptureStatus(),
+        streamingService.getJitterBufferPreference(),
       ])
       if (configResponse.success && configResponse.data) {
         setConfig({
@@ -49,6 +57,9 @@ export default function WebRTCSettingsTab() {
       }
       if (diagnosticsResponse.success && diagnosticsResponse.data) {
         setDiagnosticsCapture(diagnosticsResponse.data)
+      }
+      if (jitterResponse.success && jitterResponse.data) {
+        setJitterBuffer(normalizeJitterBufferPreference(jitterResponse.data))
       }
     } catch (error) {
       console.error('加载 WebRTC 配置失败:', error)
@@ -143,15 +154,35 @@ export default function WebRTCSettingsTab() {
         }
       }
 
-      const response = await streamingService.saveWebRTCConfig(config)
+      const normalizedJitter = normalizeJitterBufferPreference(jitterBuffer)
+      if (normalizedJitter.mode !== 'fixed' && normalizedJitter.minMs > normalizedJitter.maxMs) {
+        toast({
+          title: t('devices.settings.webrtc.saveFailed'),
+          description: t('devices.settings.webrtc.jitterBufferInvalidRange'),
+          variant: 'destructive',
+        })
+        return
+      }
 
-      if (response.success) {
+      const [response, jitterSave] = await Promise.all([
+        streamingService.saveWebRTCConfig(config),
+        streamingService.setJitterBufferPreference(normalizedJitter),
+      ])
+
+      if (response.success && jitterSave.success) {
+        if (jitterSave.data) {
+          setJitterBuffer(normalizeJitterBufferPreference(jitterSave.data))
+        }
         toast({
           title: t('devices.settings.webrtc.saveSuccess'),
           description: t('devices.settings.webrtc.saveSuccessDescription'),
         })
       } else {
-        throw new Error(response.errorMessage || t('devices.settings.webrtc.saveFailed'))
+        throw new Error(
+          response.errorMessage ||
+            jitterSave.errorMessage ||
+            t('devices.settings.webrtc.saveFailed')
+        )
       }
     } catch (error) {
       console.error('保存 WebRTC 配置失败:', error)
@@ -288,6 +319,94 @@ export default function WebRTCSettingsTab() {
               onChange={(e) => void handleDiagnosticsCaptureToggle(e.target.checked)}
               className="h-4 w-4 rounded border-gray-300 text-blue-600 focus:ring-blue-500 disabled:opacity-50"
             />
+          </div>
+
+          <div className="pt-4 border-t space-y-3">
+            <div>
+              <Label className="text-base">{t('devices.settings.webrtc.jitterBufferTitle')}</Label>
+              <p className="text-xs text-gray-500 dark:text-gray-400 mt-1">
+                {t('devices.settings.webrtc.jitterBufferHint')}
+              </p>
+            </div>
+
+            <div className="flex flex-wrap gap-4">
+              {(['fixed', 'range', 'adaptive'] as JitterBufferMode[]).map((mode) => (
+                <label key={mode} className="flex items-center gap-2 text-sm cursor-pointer">
+                  <input
+                    type="radio"
+                    name="jitterBufferMode"
+                    value={mode}
+                    checked={jitterBuffer.mode === mode}
+                    onChange={() => setJitterBuffer((prev) => ({ ...prev, mode }))}
+                    className="h-4 w-4 border-gray-300 text-blue-600 focus:ring-blue-500"
+                  />
+                  {t(`devices.settings.webrtc.jitterBufferMode.${mode}`)}
+                </label>
+              ))}
+            </div>
+
+            {jitterBuffer.mode === 'fixed' ? (
+              <div className="max-w-xs">
+                <Label htmlFor="jitterFixedMs">{t('devices.settings.webrtc.jitterBufferFixedMs')}</Label>
+                <Input
+                  id="jitterFixedMs"
+                  type="number"
+                  min={20}
+                  max={500}
+                  value={jitterBuffer.fixedMs}
+                  onChange={(e) => {
+                    const value = parseInt(e.target.value, 10)
+                    setJitterBuffer((prev) => ({
+                      ...prev,
+                      fixedMs: Number.isFinite(value) ? value : prev.fixedMs,
+                    }))
+                  }}
+                  className="mt-1"
+                />
+              </div>
+            ) : (
+              <div className="grid grid-cols-2 gap-4 max-w-md">
+                <div>
+                  <Label htmlFor="jitterMinMs">{t('devices.settings.webrtc.jitterBufferMinMs')}</Label>
+                  <Input
+                    id="jitterMinMs"
+                    type="number"
+                    min={0}
+                    max={500}
+                    value={jitterBuffer.minMs}
+                    onChange={(e) => {
+                      const value = parseInt(e.target.value, 10)
+                      setJitterBuffer((prev) => ({
+                        ...prev,
+                        minMs: Number.isFinite(value) ? value : prev.minMs,
+                      }))
+                    }}
+                    className="mt-1"
+                  />
+                </div>
+                <div>
+                  <Label htmlFor="jitterMaxMs">{t('devices.settings.webrtc.jitterBufferMaxMs')}</Label>
+                  <Input
+                    id="jitterMaxMs"
+                    type="number"
+                    min={20}
+                    max={500}
+                    value={jitterBuffer.maxMs}
+                    onChange={(e) => {
+                      const value = parseInt(e.target.value, 10)
+                      setJitterBuffer((prev) => ({
+                        ...prev,
+                        maxMs: Number.isFinite(value) ? value : prev.maxMs,
+                      }))
+                    }}
+                    className="mt-1"
+                  />
+                </div>
+              </div>
+            )}
+            <p className="text-xs text-gray-500 dark:text-gray-400">
+              {t(`devices.settings.webrtc.jitterBufferModeHint.${jitterBuffer.mode}`)}
+            </p>
           </div>
 
           <div className="flex gap-2 pt-4">

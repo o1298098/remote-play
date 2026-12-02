@@ -253,6 +253,8 @@ builder.Services.AddScoped<RemotePlay.Contracts.Services.IProfileService, Remote
 builder.Services.AddScoped<RemotePlay.Contracts.Services.IAuthService, RemotePlay.Services.Auth.AuthService>();
 
 // 注册WebRTC服务
+builder.Services.AddSingleton<RemotePlay.Services.WebRTC.IJitterBufferPreferenceService,
+    RemotePlay.Services.WebRTC.JitterBufferPreferenceService>();
 builder.Services.AddSingleton<RemotePlay.Services.WebRTC.WebRTCSignalingService>();
 
 // 注册延时统计服务

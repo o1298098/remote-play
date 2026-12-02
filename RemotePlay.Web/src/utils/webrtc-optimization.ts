@@ -305,7 +305,7 @@ export function createAdaptiveJitterTargetController(options?: {
 }): AdaptiveJitterTargetController {
   const minMs = options?.minMs ?? 60
   const maxMs = options?.maxMs ?? 180
-  const initialMs = Math.min(maxMs, Math.max(minMs, options?.initialMs ?? 100))
+  const initialMs = Math.min(maxMs, Math.max(minMs, options?.initialMs ?? 120))
   let targetMs = initialMs
   let lastAppliedMs = initialMs
   let stableTicks = 0

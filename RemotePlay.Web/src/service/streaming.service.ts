@@ -258,6 +258,37 @@ export const streamingService = {
     })
   },
 
+  /**
+   * 获取 jitter buffer / playout-delay 偏好
+   */
+  getJitterBufferPreference: async (): Promise<ApiResponse<JitterBufferPreferenceDto>> => {
+    return apiRequest<JitterBufferPreferenceDto>('/streaming/webrtc/jitter-buffer', {
+      method: 'GET',
+    })
+  },
+
+  /**
+   * 保存 jitter buffer / playout-delay 偏好（新会话生效）
+   */
+  setJitterBufferPreference: async (
+    preference: JitterBufferPreferenceDto
+  ): Promise<ApiResponse<JitterBufferPreferenceDto>> => {
+    return apiRequest<JitterBufferPreferenceDto>('/streaming/webrtc/jitter-buffer', {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(preference),
+    })
+  },
+
+}
+
+export interface JitterBufferPreferenceDto {
+  mode: string
+  fixedMs: number
+  minMs: number
+  maxMs: number
 }
 
 export interface DiagnosticsCaptureStatus {

@@ -16,6 +16,7 @@ using RemotePlay.Services.Statistics;
 using RemotePlay.Services.Streaming.Diagnostics;
 using RemotePlay.Services.Streaming.Receiver.Rtp;
 using RemotePlay.Services.Streaming.Receiver.Video;
+using RemotePlay.Services.WebRTC;
 
 namespace RemotePlay.Services.Streaming.Receiver
 {
@@ -27,6 +28,7 @@ namespace RemotePlay.Services.Streaming.Receiver
         private readonly ILogger<WebRTCReceiver> _logger;
         private readonly string _sessionId;
         private readonly IStreamingDiagnosticsCaptureService? _diagnosticsCapture;
+        private readonly IJitterBufferPreferenceService? _jitterBufferPreference;
         private readonly LatencyStatisticsService? _latencyStats;
         private RTCPeerConnection? _peerConnection;
         private MediaStreamTrack? _videoTrack;
@@ -126,13 +128,15 @@ namespace RemotePlay.Services.Streaming.Receiver
             ILogger<WebRTCReceiver> logger,
             LatencyStatisticsService? latencyStats = null,
             string? preferredVideoCodec = null,
-            IStreamingDiagnosticsCaptureService? diagnosticsCapture = null)
+            IStreamingDiagnosticsCaptureService? diagnosticsCapture = null,
+            IJitterBufferPreferenceService? jitterBufferPreference = null)
         {
             _sessionId = sessionId;
             _peerConnection = peerConnection;
             _logger = logger;
             _latencyStats = latencyStats;
             _diagnosticsCapture = diagnosticsCapture;
+            _jitterBufferPreference = jitterBufferPreference;
             _preferredVideoCodec = NormalizePreferredVideoCodec(preferredVideoCodec);
             
             _logger.LogInformation("🎬 WebRTCReceiver initialized - SessionId: {SessionId}", _sessionId);
@@ -470,7 +474,7 @@ namespace RemotePlay.Services.Streaming.Receiver
             // Chrome 136+ 会选择 HEVC，旧版本浏览器会选择 H.264
             var videoFormats = BuildVideoFormats(h264Format, hevcFormat);
 
-            // playout-delay 扩展：协商后由 ApplyZeroPlayoutDelayHints 写入 40/180ms
+            // playout-delay 扩展：协商后由 ApplyZeroPlayoutDelayHints 按偏好写入
             var videoHeaderExtensions = new Dictionary<int, RTPHeaderExtension>
             {
                 { 1, new AbsSendTimeExtension(1) },
@@ -556,8 +560,7 @@ namespace RemotePlay.Services.Streaming.Receiver
         }
 
         /// <summary>
-        /// 告知接收端 playout-delay≈40/180ms 包络，避免默认超大缓冲，
-        /// 同时覆盖 Chromium 自适应目标上界（Safari 前端固定 120）。
+        /// 按前端配置的 jitter buffer 偏好写入 playout-delay 包络。
         /// </summary>
         private void ApplyZeroPlayoutDelayHints()
         {
@@ -568,15 +571,20 @@ namespace RemotePlay.Services.Streaming.Receiver
 
             try
             {
-                var hint = PlayoutDelayExtension.PlayoutDelay.Balanced;
+                var pref = (_jitterBufferPreference?.Get() ?? Models.WebRTC.JitterBufferPreference.Default)
+                    .Normalize();
+                var hint = new PlayoutDelayExtension.PlayoutDelay(pref.MinMs, pref.MaxMs);
                 _peerConnection.VideoStream?.SetRtpHeaderExtensionValue(
                     PlayoutDelayExtension.RTP_HEADER_EXTENSION_URI, hint);
                 _peerConnection.AudioStream?.SetRtpHeaderExtensionValue(
                     PlayoutDelayExtension.RTP_HEADER_EXTENSION_URI, hint);
+                _logger.LogDebug(
+                    "Applied playout-delay={Min}/{Max}ms (mode={Mode})",
+                    pref.MinMs, pref.MaxMs, pref.Mode);
             }
             catch (Exception ex)
             {
-                _logger.LogDebug(ex, "Failed to apply playout-delay=40/180 RTP header extension");
+                _logger.LogDebug(ex, "Failed to apply playout-delay RTP header extension");
             }
         }
         
