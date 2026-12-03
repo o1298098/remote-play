@@ -8,8 +8,8 @@ namespace RemotePlay.Models.WebRTC
         public const string SettingsKey = "webrtc.jitter_buffer";
         public const string SettingsCategory = "webrtc";
 
-        /// <summary>fixed | range | adaptive</summary>
-        public string Mode { get; set; } = JitterBufferModes.Fixed;
+        /// <summary>browser | fixed | range | adaptive</summary>
+        public string Mode { get; set; } = JitterBufferModes.Browser;
 
         /// <summary>fixed 模式的目标毫秒。</summary>
         public int FixedMs { get; set; } = 120;
@@ -22,12 +22,19 @@ namespace RemotePlay.Models.WebRTC
 
         public static JitterBufferPreference Default => new();
 
+        public bool IsBrowserManaged =>
+            string.Equals(Normalize().Mode, JitterBufferModes.Browser, StringComparison.Ordinal);
+
         public JitterBufferPreference Normalize()
         {
-            var mode = (Mode ?? JitterBufferModes.Fixed).Trim().ToLowerInvariant();
-            if (mode is not (JitterBufferModes.Fixed or JitterBufferModes.Range or JitterBufferModes.Adaptive))
+            var mode = (Mode ?? JitterBufferModes.Browser).Trim().ToLowerInvariant();
+            if (mode is not (
+                JitterBufferModes.Browser or
+                JitterBufferModes.Fixed or
+                JitterBufferModes.Range or
+                JitterBufferModes.Adaptive))
             {
-                mode = JitterBufferModes.Fixed;
+                mode = JitterBufferModes.Browser;
             }
 
             var fixedMs = Clamp(FixedMs, 20, 500);
@@ -54,11 +61,12 @@ namespace RemotePlay.Models.WebRTC
             };
         }
 
-        public int ResolveClientTargetMs()
+        public int? ResolveClientTargetMs()
         {
             var n = Normalize();
             return n.Mode switch
             {
+                JitterBufferModes.Browser => null,
                 JitterBufferModes.Fixed => n.FixedMs,
                 JitterBufferModes.Range => n.MaxMs,
                 _ => Clamp((n.MinMs + n.MaxMs) / 2, n.MinMs, n.MaxMs)
@@ -71,6 +79,7 @@ namespace RemotePlay.Models.WebRTC
 
     public static class JitterBufferModes
     {
+        public const string Browser = "browser";
         public const string Fixed = "fixed";
         public const string Range = "range";
         public const string Adaptive = "adaptive";

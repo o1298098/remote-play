@@ -339,11 +339,13 @@
         "jitterBufferTitle": "Jitter Buffer Policy",
         "jitterBufferHint": "Controls the browser playout buffer target. Applies to new streaming sessions after save.",
         "jitterBufferMode": {
+          "browser": "Browser default",
           "fixed": "Fixed value",
           "range": "Fixed range",
           "adaptive": "Adaptive"
         },
         "jitterBufferModeHint": {
+          "browser": "Let the browser manage jitter buffer; do not set client target or server playout-delay.",
           "fixed": "Client target stays at this value; server playout-delay wraps around it.",
           "range": "Server sends min/max playout-delay; client target uses max without auto-tuning.",
           "adaptive": "Auto-raises/lowers between min and max based on freezes/jitter (best on Chromium; weaker on Safari)."

@@ -155,7 +155,10 @@ export default function WebRTCSettingsTab() {
       }
 
       const normalizedJitter = normalizeJitterBufferPreference(jitterBuffer)
-      if (normalizedJitter.mode !== 'fixed' && normalizedJitter.minMs > normalizedJitter.maxMs) {
+      if (
+        (normalizedJitter.mode === 'range' || normalizedJitter.mode === 'adaptive') &&
+        normalizedJitter.minMs > normalizedJitter.maxMs
+      ) {
         toast({
           title: t('devices.settings.webrtc.saveFailed'),
           description: t('devices.settings.webrtc.jitterBufferInvalidRange'),
@@ -330,7 +333,7 @@ export default function WebRTCSettingsTab() {
             </div>
 
             <div className="flex flex-wrap gap-4">
-              {(['fixed', 'range', 'adaptive'] as JitterBufferMode[]).map((mode) => (
+              {(['browser', 'fixed', 'range', 'adaptive'] as JitterBufferMode[]).map((mode) => (
                 <label key={mode} className="flex items-center gap-2 text-sm cursor-pointer">
                   <input
                     type="radio"
@@ -364,7 +367,7 @@ export default function WebRTCSettingsTab() {
                   className="mt-1"
                 />
               </div>
-            ) : (
+            ) : jitterBuffer.mode === 'range' || jitterBuffer.mode === 'adaptive' ? (
               <div className="grid grid-cols-2 gap-4 max-w-md">
                 <div>
                   <Label htmlFor="jitterMinMs">{t('devices.settings.webrtc.jitterBufferMinMs')}</Label>
@@ -403,7 +406,7 @@ export default function WebRTCSettingsTab() {
                   />
                 </div>
               </div>
-            )}
+            ) : null}
             <p className="text-xs text-gray-500 dark:text-gray-400">
               {t(`devices.settings.webrtc.jitterBufferModeHint.${jitterBuffer.mode}`)}
             </p>

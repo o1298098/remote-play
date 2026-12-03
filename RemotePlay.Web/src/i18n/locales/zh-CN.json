@@ -339,11 +339,13 @@
         "jitterBufferTitle": "Jitter Buffer 策略",
         "jitterBufferHint": "控制浏览器播放缓冲目标；保存后对新串流会话生效。",
         "jitterBufferMode": {
+          "browser": "浏览器默认",
           "fixed": "固定值",
           "range": "固定范围",
           "adaptive": "自适应"
         },
         "jitterBufferModeHint": {
+          "browser": "由浏览器自行管理缓冲；不写入客户端 target，也不发送服务端 playout-delay。",
           "fixed": "客户端目标固定为该毫秒数；服务端 playout-delay 自动包在其附近。",
           "range": "服务端按最小/最大包络发送；客户端目标取最大值，不做自动升降。",
           "adaptive": "在最小~最大之间按卡顿/抖动自动升降（Chromium 更有效；Safari 支持较弱）。"

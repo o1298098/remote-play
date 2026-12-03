@@ -56,17 +56,17 @@ namespace RemotePlay.Services.Streaming.Pipeline
             _hostType = hostType;
 
             // 使用 Channel 实现高性能无锁队列
-            // DropOldest：过载时丢弃最旧数据，优先保留最新画面，避免排队延迟堆积
+            // DropWrite 策略：当满时丢弃新数据（保护内存）
             _inputChannel = Channel.CreateBounded<byte[]>(new BoundedChannelOptions(inputCapacity)
             {
-                FullMode = BoundedChannelFullMode.DropOldest,
+                FullMode = BoundedChannelFullMode.DropWrite,
                 SingleReader = true,
                 SingleWriter = false
             });
 
             _outputChannel = Channel.CreateBounded<AVPacket>(new BoundedChannelOptions(outputCapacity)
             {
-                FullMode = BoundedChannelFullMode.DropOldest,
+                FullMode = BoundedChannelFullMode.DropWrite,
                 SingleReader = false,
                 SingleWriter = true
             });

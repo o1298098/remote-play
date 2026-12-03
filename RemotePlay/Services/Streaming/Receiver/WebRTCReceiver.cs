@@ -573,6 +573,12 @@ namespace RemotePlay.Services.Streaming.Receiver
             {
                 var pref = (_jitterBufferPreference?.Get() ?? Models.WebRTC.JitterBufferPreference.Default)
                     .Normalize();
+                if (pref.Mode == Models.WebRTC.JitterBufferModes.Browser)
+                {
+                    _logger.LogDebug("Skip playout-delay (browser-managed jitter buffer)");
+                    return;
+                }
+
                 var hint = new PlayoutDelayExtension.PlayoutDelay(pref.MinMs, pref.MaxMs);
                 _peerConnection.VideoStream?.SetRtpHeaderExtensionValue(
                     PlayoutDelayExtension.RTP_HEADER_EXTENSION_URI, hint);

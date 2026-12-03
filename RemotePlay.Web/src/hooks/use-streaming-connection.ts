@@ -5,6 +5,7 @@ import { streamingService } from '@/service/streaming.service'
 import { streamingHubService, type ClientVideoStats } from '@/service/streaming-hub.service'
 import {
   DEFAULT_JITTER_BUFFER_PREFERENCE,
+  isBrowserManagedJitterBuffer,
   normalizeJitterBufferPreference,
   resolveFixedClientTargetMs,
   type JitterBufferPreference,
@@ -54,20 +55,13 @@ interface ConnectOptions {
   reuseRemotePlaySessionId?: string
 }
 
-// 解码器卡死恢复（常见于 Chrome + macOS H.265）：仍有入站流量，但 framesDecoded 长时间不涨。
-// 分级处理，避免短暂卡顿就连环 ForceReset；网络中断 / 主机暂停（无流量）不触发。
-/** 停滞达到该时长 → 先请求关键帧 */
-const DECODER_KEYFRAME_STALL_MS = 3000
-/** 仍无解码进展 → 再 ForceReset ReorderQueue */
-const DECODER_SOFT_RESET_STALL_MS = 5500
-/** ForceReset 最短间隔，避免短时间连环重置 */
-const DECODER_SOFT_RESET_COOLDOWN_MS = 10000
-/** 软恢复仍无效 → 重建 WebRTC（换解码器） */
-const WEBRTC_REBUILD_STALL_MS = 12000
+// 解码器卡死恢复（常见于 Chrome + macOS H.265）：有入站流量但 framesDecoded 长时间不涨。
+// 回退到 GSSAPI 基线策略：不在前端连环要关键帧/ForceReset（会放大 wait-IDR 冻结），只在确认楔死后重建。
+const WEBRTC_REBUILD_STALL_MS = 6000
 /** 重建前要求累计收到的字节数，确认码流仍在 */
 const WEBRTC_REBUILD_MIN_BYTES_RECEIVED = 80_000 // ≈0.6Mbps·1s
 /** 重建 WebRTC 冷却 */
-const WEBRTC_REBUILD_COOLDOWN_MS = 45000
+const WEBRTC_REBUILD_COOLDOWN_MS = 30000
 /** PS5 唤醒到可发现的最长等待 */
 const DEVICE_READY_TIMEOUT_MS = 90000
 const DEVICE_READY_CHECK_INTERVAL_MS = 1000
@@ -241,8 +235,6 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
     received: number
     bytes: number
     decodedAt: number
-    lastKeyframeAt: number
-    lastSoftResetAt: number
   } | null>(null)
   const rebuildInFlightRef = useRef(false)
   const lastRebuildAtRef = useRef(0)
@@ -611,17 +603,23 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
     ]
   )
 
-  const resolveConfiguredTargetMs = useCallback(() => {
+  const resolveConfiguredTargetMs = useCallback((): number | null => {
     const pref = jitterBufferPreferenceRef.current
+    if (isBrowserManagedJitterBuffer(pref)) {
+      return null
+    }
     if (pref.mode === 'adaptive') {
       return adaptiveJitterTargetRef.current.getTargetMs()
     }
     return resolveFixedClientTargetMs(pref)
   }, [])
 
-  const applyReceiverLatencyHints = useCallback((receiver: RTCRtpReceiver, targetMs?: number) => {
+  const applyReceiverLatencyHints = useCallback((receiver: RTCRtpReceiver, targetMs?: number | null) => {
     const anyReceiver = receiver as any
-    const preferredTargetMs = targetMs ?? resolveConfiguredTargetMs()
+    const preferredTargetMs = targetMs === undefined ? resolveConfiguredTargetMs() : targetMs
+    if (preferredTargetMs == null) {
+      return
+    }
     const preferredDelaySec = preferredTargetMs / 1000
     try {
       if ('playoutDelayHint' in anyReceiver) {
@@ -639,10 +637,13 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
   }, [resolveConfiguredTargetMs])
 
   const reinforceLatencyHints = useCallback(
-    (pc: RTCPeerConnection | null, targetMs?: number) => {
+    (pc: RTCPeerConnection | null, targetMs?: number | null) => {
       if (!pc) return
       try {
-        const nextTarget = targetMs ?? resolveConfiguredTargetMs()
+        const nextTarget = targetMs === undefined ? resolveConfiguredTargetMs() : targetMs
+        if (nextTarget == null) {
+          return
+        }
         pc.getReceivers().forEach((receiver) => applyReceiverLatencyHints(receiver, nextTarget))
       } catch (error) {
         console.warn('⚠️ 刷新接收器延迟提示失败:', error)
@@ -2967,8 +2968,6 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
             received,
             bytes,
             decodedAt: now,
-            lastKeyframeAt: watch?.lastKeyframeAt ?? 0,
-            lastSoftResetAt: watch?.lastSoftResetAt ?? 0,
           }
           setIsStalling(false)
           return
@@ -2976,48 +2975,8 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
 
         const stalledMs = now - watch.decodedAt
         const bytesArrived = Math.max(0, bytes - watch.bytes)
-        const framesArrived = Math.max(0, received - watch.received)
-        const trafficAlive = bytesArrived >= 20_000 || framesArrived >= 15
-
-        // 有流量、无新解码：分级恢复，避免 1.5s/2s 就连环 ForceReset
-        if (stalledMs >= DECODER_KEYFRAME_STALL_MS && trafficAlive) {
-          setIsStalling(true)
-          const videoEl = videoRef.current
-          if (videoEl?.paused) {
-            void videoEl.play().catch(() => undefined)
-          }
-
-          // 1) 先要关键帧
-          if (now - watch.lastKeyframeAt >= KEYFRAME_REQUEST_COOLDOWN_MS) {
-            decoderWatchRef.current = { ...watch, lastKeyframeAt: now }
-            console.warn('⚠️ 有流量无解码，先请求关键帧', {
-              stalledMs,
-              bytesArrived,
-              framesArrived,
-            })
-            requestKeyframe('bytes-without-decode')
-          }
-
-          // 2) 仍卡住再 ForceReset（更长门限 + 独立冷却）
-          if (
-            stalledMs >= DECODER_SOFT_RESET_STALL_MS &&
-            now - watch.lastSoftResetAt >= DECODER_SOFT_RESET_COOLDOWN_MS
-          ) {
-            decoderWatchRef.current = {
-              ...decoderWatchRef.current!,
-              lastSoftResetAt: now,
-            }
-            console.warn('⚠️ 关键帧后仍无解码，执行 ReorderQueue 软重置', {
-              stalledMs,
-              bytesArrived,
-              framesArrived,
-            })
-            void forceResetReorderQueueRef.current?.({ silent: true })
-          }
-        }
-
-        // 软恢复仍无效再重建 WebRTC
         if (stalledMs >= WEBRTC_REBUILD_STALL_MS && bytesArrived >= WEBRTC_REBUILD_MIN_BYTES_RECEIVED) {
+          setIsStalling(true)
           rebuildWebRtcRef.current?.(
             `decoder-wedged ${Math.round(stalledMs / 1000)}s, +${bytesArrived}B without decode`
           )
@@ -3146,7 +3105,7 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
           return
         }
       } else {
-        // 直播流：画面卡死检测交给 checkDecoderWedge（有流量无解码 → 要关键帧）
+        // 直播流：画面卡死检测交给 checkDecoderWedge（有流量无解码 → 重建）
         return
       }
 
@@ -3335,7 +3294,7 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
 
         const pref = jitterBufferPreferenceRef.current
         let reportedTargetMs = resolveConfiguredTargetMs()
-        if (pref.mode === 'adaptive') {
+        if (pref.mode === 'adaptive' && !isBrowserManagedJitterBuffer(pref)) {
           const adapted = adaptiveJitterTargetRef.current.update({
             jitterBufferMs: jitterResult.avgMs,
             rtpJitterMs,

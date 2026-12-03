@@ -79,7 +79,7 @@ namespace RemotePlay.Controllers
                     });
                 }
 
-                await stream.RequestKeyframeAsync(holdForIdr: true);
+                await stream.RequestKeyframeAsync();
 
                 _logger.LogInformation("🎯 StreamingController keyframe request succeeded: {SessionId}", sessionId);
 

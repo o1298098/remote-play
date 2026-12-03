@@ -18,8 +18,7 @@ namespace RemotePlay.Services.Streaming.Receiver
 
     public sealed partial class WebRTCReceiver
     {
-        private static readonly TimeSpan KEYFRAME_REQUEST_COOLDOWN = TimeSpan.FromMilliseconds(2000);
-        private const double LOSS_KEYFRAME_FRACTION_THRESHOLD = 0.015; // 1.5%
+        private static readonly TimeSpan KEYFRAME_REQUEST_COOLDOWN = TimeSpan.FromMilliseconds(500);
         private static readonly TimeSpan RTCP_SUMMARY_INTERVAL = TimeSpan.FromSeconds(10);
         private readonly object _rtcpLock = new();
         private DateTime _lastKeyframeRequestTime = DateTime.MinValue;
@@ -101,10 +100,8 @@ namespace RemotePlay.Services.Streaming.Receiver
                                 DateTime.UtcNow);
                         }
 
-                        // Chrome 零缓冲时偶发 1 个包丢失很常见；每个丢包都要 IDR 会造成冻结风暴。
-                        // 仅在短期丢包率偏高时再要关键帧。
-                        var fraction = report.FractionLost / 256.0;
-                        if (newLoss && fraction >= LOSS_KEYFRAME_FRACTION_THRESHOLD)
+                        // 服务端不支持重传，浏览器丢了任何一个包都只能靠关键帧恢复；不依赖 PLI 是否被正确识别
+                        if (newLoss)
                         {
                             Interlocked.Increment(ref _rtcpLossKeyframeCount);
                             RequestKeyframeFromFeedback("RR-loss");

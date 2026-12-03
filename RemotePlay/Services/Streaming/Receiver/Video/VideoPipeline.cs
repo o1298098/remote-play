@@ -13,13 +13,15 @@ namespace RemotePlay.Services.Streaming.Receiver.Video
     /// </summary>
     internal sealed class VideoPipeline : IDisposable
     {
-        // 上游偶尔突发；过小会频繁满队并进入等 IDR（卡顿+码率塌缩），过大才容易堆延迟
-        private const int QUEUE_CAPACITY = 12;
+        // 上游（重排/FEC）偶尔会一次性吐出多帧，队列太小会把短暂突发误判为发送瓶颈
+        private const int QUEUE_CAPACITY = 30;
         private static readonly TimeSpan SlowSendThreshold = TimeSpan.FromMilliseconds(50);
         /// <summary>队列等待超过该阈值时打 Warning，帮助对照客户端周期性缓冲上涨。</summary>
         private static readonly TimeSpan HighQueueAgeThreshold = TimeSpan.FromMilliseconds(80);
         private const uint VIDEO_CLOCK_RATE = 90000;
         private const uint DEFAULT_FRAME_DURATION = VIDEO_CLOCK_RATE / 60;
+        private const uint MIN_FRAME_DURATION = VIDEO_CLOCK_RATE / 240;
+        private const uint MAX_FRAME_DURATION = VIDEO_CLOCK_RATE;
         private static readonly TimeSpan KeyframeRetryInterval = TimeSpan.FromSeconds(1);
         private static readonly TimeSpan MaxWaitForIdr = TimeSpan.FromSeconds(5);
         private static readonly TimeSpan StatsLogInterval = TimeSpan.FromSeconds(5);
@@ -36,6 +38,7 @@ namespace RemotePlay.Services.Streaming.Receiver.Video
         private long _waitingSinceTicks;
         private long _lastKeyframeRequestTicks;
 
+        private long _lastSentArrivalTicks;
         private long _frameIndex;
         private long _sentCount;
         private long _failedCount;
@@ -43,9 +46,6 @@ namespace RemotePlay.Services.Streaming.Receiver.Video
         private long _lastStatsLogTicks;
         private long _lastSlowSendLogTicks;
         private long _lastHighQueueAgeLogTicks;
-        private long _lastSendWallTicks;
-        private const uint MIN_FRAME_DURATION = VIDEO_CLOCK_RATE / 240; // ~4.1ms
-        private const uint MAX_FRAME_DURATION = VIDEO_CLOCK_RATE / 15;  // ~66ms，避免一次卡顿把时间线拉飞
 
         // 诊断窗口统计（除 _windowIdrReceived 外只在发送线程中读写）
         private long _windowIdrReceived;
@@ -141,19 +141,17 @@ namespace RemotePlay.Services.Streaming.Receiver.Video
             {
                 if (_waitingForIdr && !isIdr)
                 {
-                    // 缺少参考帧时强行放行 P 帧，Chrome 常会持续解出黑帧（framesDecoded 仍增长）
                     Interlocked.Increment(ref _droppedCount);
                     if (Stopwatch.GetElapsedTime(_waitingSinceTicks, now) > MaxWaitForIdr)
                     {
-                        _logger?.LogWarning("⚠️ Still waiting for IDR after {Seconds}s; keep dropping non-key frames and retry keyframe", MaxWaitForIdr.TotalSeconds);
-                        _waitingSinceTicks = now;
-                        RequestKeyframe("waiting-for-idr-timeout", force: true);
+                        _logger?.LogWarning("⚠️ No keyframe after waiting {Seconds}s for IDR, resuming non-key frames", MaxWaitForIdr.TotalSeconds);
+                        _waitingForIdr = false;
                     }
                     else
                     {
                         RequestKeyframe("waiting-for-idr", force: false);
+                        return false;
                     }
-                    return false;
                 }
 
                 if (isIdr)
@@ -227,8 +225,7 @@ namespace RemotePlay.Services.Streaming.Receiver.Video
                         continue;
                     }
 
-                    // 按发送墙钟推进 RTP 时间线，避免“固定 1/60s × 突发多帧”把媒体时钟超前，撑大浏览器缓冲
-                    uint duration = ComputeWallClockDuration();
+                    uint duration = ComputeDuration(frame.ArrivalTicks);
                     try
                     {
                         long sendStart = Stopwatch.GetTimestamp();
@@ -288,17 +285,16 @@ namespace RemotePlay.Services.Streaming.Receiver.Video
             }
         }
 
-        private uint ComputeWallClockDuration()
+        private uint ComputeDuration(long arrivalTicks)
         {
-            long now = Stopwatch.GetTimestamp();
-            long previous = _lastSendWallTicks;
-            _lastSendWallTicks = now;
+            long previous = _lastSentArrivalTicks;
+            _lastSentArrivalTicks = arrivalTicks;
             if (previous == 0)
             {
                 return DEFAULT_FRAME_DURATION;
             }
 
-            double rtpUnits = Stopwatch.GetElapsedTime(previous, now).TotalSeconds * VIDEO_CLOCK_RATE;
+            double rtpUnits = Stopwatch.GetElapsedTime(previous, arrivalTicks).TotalSeconds * VIDEO_CLOCK_RATE;
             return (uint)Math.Clamp(rtpUnits, MIN_FRAME_DURATION, MAX_FRAME_DURATION);
         }
 

@@ -350,8 +350,7 @@ namespace RemotePlay.Services.Streaming.Core
             _avHandler.SetAdaptiveStreamManager(_adaptiveStreamManager, OnProfileSwitched);
 
             // ✅ 设置请求关键帧回调（用于超时恢复）
-            // 可选参数方法组不能直接转 Func<Task>，需包一层
-            _avHandler.SetRequestKeyframeCallback(() => RequestKeyframeAsync());
+            _avHandler.SetRequestKeyframeCallback(RequestKeyframeAsync);
         }
 
         #endregion
@@ -546,7 +545,7 @@ namespace RemotePlay.Services.Streaming.Core
                     {
                         _avPipeline.SetAdaptiveStreamManager(_adaptiveStreamManager, OnProfileSwitched);
                     }
-                    _avPipeline.SetRequestKeyframeCallback(() => RequestKeyframeAsync());
+                    _avPipeline.SetRequestKeyframeCallback(RequestKeyframeAsync);
                     _avPipeline.SetHapticsHandler(_hapticsConverter != null ? _hapticsConverter.ProcessPacket : null);
                     
                     // 启动统计监控
@@ -1904,25 +1903,8 @@ namespace RemotePlay.Services.Streaming.Core
         /// 发送 IDR 请求（请求 PS5 发送关键帧）
         /// ✅ 公共方法：允许外部（如 WebRTCReceiver）请求关键帧
         /// </summary>
-        /// <param name="holdForIdr">
-        /// true 时先停发非关键帧再要 IDR，避免继续把断链 P 帧喂给 Chrome 硬件解码器。
-        /// 注意：EnterWaitForIdr 内部也会回调本方法，因此回调路径必须保持 holdForIdr=false，防止递归。
-        /// </param>
-        public async Task RequestKeyframeAsync(bool holdForIdr = false)
+        public async Task RequestKeyframeAsync()
         {
-            if (holdForIdr)
-            {
-                try
-                {
-                    // 会经 OnKeyframeRequested 再进一次本方法（holdForIdr=false）
-                    _receiver?.EnterWaitForIdr();
-                }
-                catch (Exception ex)
-                {
-                    _logger.LogDebug(ex, "EnterWaitForIdr before keyframe failed");
-                }
-            }
-
             // ✅ 添加冷却机制：防止频繁请求关键帧（PS5 可能忽略过于频繁的请求）
             var now = DateTime.UtcNow;
             if (_lastKeyframeRequest != DateTime.MinValue && 
@@ -1949,29 +1931,11 @@ namespace RemotePlay.Services.Streaming.Core
             if (_usePipeline && _avPipeline != null)
             {
                 _avPipeline.ForceResetReorderQueue();
-                // 先等关键帧再往浏览器推，避免重置后短暂 P 帧导致黑屏/闪烁
-                try
-                {
-                    _receiver?.EnterWaitForIdr();
-                }
-                catch (Exception ex)
-                {
-                    _logger.LogDebug(ex, "EnterWaitForIdr after reorder reset failed");
-                }
                 _ = RequestKeyframeAsync();
                 return;
             }
 
             _avHandler?.ForceResetReorderQueue();
-            try
-            {
-                _receiver?.EnterWaitForIdr();
-            }
-            catch (Exception ex)
-            {
-                _logger.LogDebug(ex, "EnterWaitForIdr after reorder reset failed");
-            }
-            _ = RequestKeyframeAsync();
         }
         
         /// <summary>
