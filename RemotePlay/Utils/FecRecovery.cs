@@ -3,7 +3,7 @@
 namespace RemotePlay.Utils
 {
     /// <summary>
-    /// FEC 恢复工具 - 基于 pyjerasure 逻辑实现
+    /// FEC 恢复工具 - 基于固定长度 Reed-Solomon shard
     /// </summary>
     public static class FecRecovery
     {
@@ -13,25 +13,25 @@ namespace RemotePlay.Utils
         /// </summary>
         public static int AlignSize(int maxSize)
         {
-            // pyjerasure 默认 w=8，按 8 字节对齐
             return (maxSize + 7) & ~7;
         }
 
         /// <summary>
-        /// 尝试恢复缺失的包
+        /// 尝试恢复缺失的包。
         /// </summary>
-        /// <param name="packets">包列表（包含占位符的空包）</param>
+        /// <param name="packets">包列表（缺失位置为空数组）</param>
         /// <param name="missingIndices">缺失的包索引列表</param>
         /// <param name="unitsSrc">源包数量</param>
         /// <param name="unitsFec">FEC 包数量</param>
         /// <param name="logger">日志记录器</param>
-        /// <returns>恢复是否成功</returns>
+        /// <param name="unitSize">固定 unit 长度；>0 时按该长度写回，禁止 rstrip(0)</param>
         public static bool TryRecover(
             List<byte[]> packets,
             List<int> missingIndices,
             int unitsSrc,
             int unitsFec,
-            ILogger logger)
+            ILogger logger,
+            int unitSize = 0)
         {
             if (missingIndices == null || missingIndices.Count == 0)
                 return false;
@@ -43,12 +43,15 @@ namespace RemotePlay.Utils
                 return false;
             }
 
-            int maxSize = 0;
-            for (int i = 0; i < packets.Count; i++)
+            int maxSize = unitSize > 0 ? unitSize : 0;
+            if (maxSize == 0)
             {
-                if (packets[i] != null && packets[i].Length > 0)
+                for (int i = 0; i < packets.Count; i++)
                 {
-                    maxSize = Math.Max(maxSize, packets[i].Length);
+                    if (packets[i] != null && packets[i].Length > 0)
+                    {
+                        maxSize = Math.Max(maxSize, packets[i].Length);
+                    }
                 }
             }
 
@@ -59,21 +62,17 @@ namespace RemotePlay.Utils
             }
 
             int alignedSize = AlignSize(maxSize);
-
             int totalUnits = unitsSrc + unitsFec;
             var shards = new byte[totalUnits][];
             var shardPresent = new bool[totalUnits];
 
-            // 将所有包填充到对齐大小
             for (int i = 0; i < totalUnits && i < packets.Count; i++)
             {
                 var pkt = packets[i];
                 if (pkt != null && pkt.Length > 0)
                 {
-                    // 填充到对齐大小
                     shards[i] = new byte[alignedSize];
                     Buffer.BlockCopy(pkt, 0, shards[i], 0, Math.Min(pkt.Length, alignedSize));
-                    // 剩余部分已经是 0（new byte 初始化）
                     shardPresent[i] = true;
                 }
                 else
@@ -83,7 +82,6 @@ namespace RemotePlay.Utils
                 }
             }
 
-            // 补齐所有分片
             for (int i = 0; i < totalUnits; i++)
             {
                 if (shards[i] == null)
@@ -101,34 +99,20 @@ namespace RemotePlay.Utils
                 var codec = ReedSolomon.NET.ReedSolomon.Create(unitsSrc, unitsFec);
                 codec.DecodeMissing(shards, shardPresent, 0, alignedSize);
 
-                // 恢复成功后，将恢复的数据写回到 packets[index]，并去掉尾部零
-                // for index in missing:
-                //     packets[index] = restored[size * index : size * (index + 1)].rstrip(b"\x00")
-                // 注意：ReedSolomon.NET 的 DecodeMissing 会直接修改 shards 数组中缺失的分片
                 bool anyRestored = false;
+                int writeLen = unitSize > 0 ? unitSize : alignedSize;
                 foreach (int index in missingIndices)
                 {
-                    if (index >= 0 && index < shards.Length && index < packets.Count)
+                    if (index < 0 || index >= shards.Length || index >= packets.Count)
                     {
-                        // DecodeMissing 会将缺失的分片恢复到 shards[index]
-                        var restored = shards[index];
-                        
-                        // rstrip(b"\x00")：从尾部去掉零
-                        int actualLength = restored.Length;
-                        while (actualLength > 0 && restored[actualLength - 1] == 0)
-                        {
-                            actualLength--;
-                        }
-
-                        if (actualLength > 0)
-                        {
-                            // 写回到 packets[index]
-                            var trimmed = new byte[actualLength];
-                            Buffer.BlockCopy(restored, 0, trimmed, 0, actualLength);
-                            packets[index] = trimmed;
-                            anyRestored = true;
-                        }
+                        continue;
                     }
+
+                    var restored = shards[index];
+                    var output = new byte[writeLen];
+                    Buffer.BlockCopy(restored, 0, output, 0, Math.Min(writeLen, restored.Length));
+                    packets[index] = output;
+                    anyRestored = true;
                 }
 
                 if (anyRestored)
@@ -136,11 +120,9 @@ namespace RemotePlay.Utils
                     logger.LogDebug("✅ FEC recovered {Count} missing packets", missingIndices.Count);
                     return true;
                 }
-                else
-                {
-                    logger.LogWarning("⚠️ FEC decode recovered no packets");
-                    return false;
-                }
+
+                logger.LogWarning("⚠️ FEC decode recovered no packets");
+                return false;
             }
             catch (Exception ex)
             {

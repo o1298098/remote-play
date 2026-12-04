@@ -255,9 +255,12 @@ namespace RemotePlay.Services.Streaming.AV
                 return;
             }
 
-            // ✅ 推送序列号统计（类似 chiaki 的 chiaki_packet_stats_push_seq）
-            // 使用 FrameIndex 作为序列号（音频和视频都使用）
-            _packetStats?.PushSeq(packet.FrameIndex);
+            // 仅音频走 seq 统计，且必须用包序号 Index（chiaki: takion seq）。
+            // 视频用 FrameIndex 会把同帧多 unit 算成「收包远大于序号跨度」，每个窗口虚增固定丢包。
+            if (packet.Type == HeaderType.AUDIO)
+            {
+                _packetStats?.PushSeq(packet.Index);
+            }
             
             // 检测并处理 adaptive_stream_index 切换
             if (packet.Type == HeaderType.VIDEO && _adaptiveStreamManager != null)
@@ -1199,9 +1202,9 @@ namespace RemotePlay.Services.Streaming.AV
                             return true;
                         }
                         
-                        // H.265: NAL type 19/20 = IDR
+                        // H.265: IRAP（BLA/IDR/CRA = 16..21），PS5 常用 CRA(21)
                         byte hevcType = (byte)((nalHeader >> 1) & 0x3F);
-                        if (hevcType == 19 || hevcType == 20)
+                        if (hevcType is >= 16 and <= 21)
                         {
                             return true;
                         }

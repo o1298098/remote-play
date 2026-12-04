@@ -10,11 +10,12 @@ export interface JitterBufferPreference {
   maxMs: number
 }
 
+/** LAN 优先默认：adaptive 40–80ms，比 browser 更可控且仍低延迟 */
 export const DEFAULT_JITTER_BUFFER_PREFERENCE: JitterBufferPreference = {
-  mode: 'browser',
-  fixedMs: 120,
+  mode: 'adaptive',
+  fixedMs: 60,
   minMs: 40,
-  maxMs: 180,
+  maxMs: 80,
 }
 
 /** API / 表单原始入参（mode 可能是任意 string；兼容 PascalCase） */

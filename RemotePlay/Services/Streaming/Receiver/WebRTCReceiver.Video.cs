@@ -30,6 +30,16 @@ namespace RemotePlay.Services.Streaming.Receiver
                 _latencyStats?.RecordPacketArrival(_sessionId, "video", _currentVideoFrameIndex);
 
                 var pipeline = _videoPipeline;
+                if (pipeline == null)
+                {
+                    // Answer/ICE 完成前就可能到帧；立刻补初始化，避免整段会话 video packets=0
+                    TryDetectNegotiatedVideoPayloadTypes();
+                    TryApplySelectedVideoCodecFromAnswer();
+                    InitializeVideoPipeline();
+                    SyncVideoSendFormat("lazy-init-on-frame");
+                    pipeline = _videoPipeline;
+                }
+
                 if (pipeline != null)
                 {
                     pipeline.OnFrame(packet, isKeyFrameHint);
@@ -43,16 +53,9 @@ namespace RemotePlay.Services.Streaming.Receiver
                     return;
                 }
                 _lastVideoPipelineWarningTime = now;
-
-                if (_videoTrack != null)
-                {
-                    _logger.LogWarning("⚠️ Video pipeline not initialized, retrying initialization ({Count} video packets received)", _videoPacketCount);
-                    InitializeVideoPipeline();
-                }
-                else
-                {
-                    _logger.LogError("❌ Video pipeline not initialized: _videoTrack is null ({Count} video packets received)", _videoPacketCount);
-                }
+                _logger.LogError(
+                    "❌ Video pipeline still null after init attempt (_videoTrack={Track}, packets dropped)",
+                    _videoTrack != null);
             }
             catch (Exception ex)
             {

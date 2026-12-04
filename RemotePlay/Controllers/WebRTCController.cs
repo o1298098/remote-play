@@ -56,6 +56,28 @@ namespace RemotePlay.Controllers
                     }
                 }
 
+                // 以会话 LaunchOptions（设备 streamType）为准；客户端仅在能力不足时回退 H264，
+                // 或在未解析到 LaunchOptions 时补上配置编码。
+                if (!string.IsNullOrWhiteSpace(request?.PreferredVideoCodec))
+                {
+                    var clientCodec = request.PreferredVideoCodec.Trim().ToLowerInvariant();
+                    var launchIsHevc = preferredCodec is "h265" or "hevc";
+                    if (clientCodec is "h264" or "avc")
+                    {
+                        if (launchIsHevc || string.IsNullOrWhiteSpace(preferredCodec))
+                        {
+                            preferredCodec = "h264";
+                        }
+                    }
+                    else if (clientCodec is "h265" or "hevc")
+                    {
+                        if (string.IsNullOrWhiteSpace(preferredCodec))
+                        {
+                            preferredCodec = "h265";
+                        }
+                    }
+                }
+
                 var (sessionId, offer) = await _signalingService.CreateSessionAsync(preferredCodec, preferLanCandidates);
                 
                 _logger.LogInformation("🎯 WebRTC offer created: {SessionId}", sessionId);
@@ -154,11 +176,11 @@ namespace RemotePlay.Controllers
                 }
                 else
                 {
-                    return NotFound(new ApiErrorResponse
+                    return BadRequest(new ApiErrorResponse
                     {
                         Success = false,
-                        ErrorMessage = "会话不存在或已过期",
-                        ErrorCode = ErrorCode.WebRtcSessionExpired
+                        ErrorMessage = "Answer 协商失败（视频编码不兼容或 SDP 未生效）",
+                        ErrorCode = ErrorCode.WebRtcAnswerProcessingFailed
                     });
                 }
             }
@@ -424,8 +446,8 @@ namespace RemotePlay.Controllers
                     });
                 }
                 
-                // 获取流实例
-                var stream = await _streamingService.GetStreamAsync(sessionGuid);
+                // AutoStartStream 在 SESSION_READY 后异步启动；trickle ICE 后前端会更快打到 connect，需短暂等待
+                var stream = await WaitForStreamAsync(sessionGuid, TimeSpan.FromSeconds(20));
                 if (stream == null)
                 {
                     return NotFound(new ApiErrorResponse
@@ -677,7 +699,31 @@ namespace RemotePlay.Controllers
                 });
             }
         }
-        
+
+        /// <summary>
+        /// 等待 AutoStartStream 完成并把 RPStream 注册进 StreamingService。
+        /// </summary>
+        private async Task<Services.Streaming.Core.RPStreamV2?> WaitForStreamAsync(Guid sessionId, TimeSpan timeout)
+        {
+            var deadline = DateTime.UtcNow + timeout;
+            var delayMs = 100;
+            while (DateTime.UtcNow < deadline)
+            {
+                var stream = await _streamingService.GetStreamAsync(sessionId);
+                if (stream != null)
+                {
+                    return stream;
+                }
+
+                await Task.Delay(delayMs);
+                delayMs = Math.Min(delayMs + 100, 500);
+            }
+
+            _logger.LogWarning(
+                "Timed out waiting for Remote Play stream: {SessionId} after {Timeout}s",
+                sessionId, timeout.TotalSeconds);
+            return null;
+        }
     }
     
     // DTO Models

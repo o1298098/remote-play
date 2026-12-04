@@ -4,6 +4,7 @@ import { apiRequest, type ApiResponse } from './api-client'
 export interface WebRTCOfferRequest {
   remotePlaySessionId?: string
   preferLanCandidates?: boolean
+  preferredVideoCodec?: 'h264' | 'h265' | string
 }
 
 // WebRTC Offer 响应

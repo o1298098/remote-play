@@ -9,10 +9,12 @@ using RemotePlay.Models.Context;
 using RemotePlay.Models.PlayStation;
 using RemotePlay.Services;
 using RemotePlay.Services.RemotePlay;
+using RemotePlay.Services.Streaming.Launch;
 using RemotePlay.Services.Streaming.Receiver;
 using RemotePlay.Services.Streaming.Controller;
 using RemotePlay.Utils;
 using System;
+using System.Globalization;
 using System.Linq;
 using System.Security.Claims;
 
@@ -331,32 +333,63 @@ namespace RemotePlay.Controllers
                     ErrorCode = ErrorCode.InvalidRequest
                 });
 
-            // 先检查是否已存在活跃的 session
+            // 设备设置每次都读：码率/分辨率改过必须进 LaunchSpec，不能沿用旧会话里的 15Mbps。
+            var deviceSettings = await _deviceSettingsService.GetEffectiveSettingsAsync(userId, _device.Id, HttpContext.RequestAborted);
+            var desiredLaunch = StreamLaunchOptionsResolver.Resolve(new RemoteSession
+            {
+                Resolution = deviceSettings.Resolution,
+                Fps = deviceSettings.FrameRate,
+                Quality = deviceSettings.Quality,
+                Bitrate = deviceSettings.Bitrate,
+                StreamType = deviceSettings.StreamType,
+                HostType = _device.HostType ?? "PS5"
+            });
+
             var existingSessions = await _sessionService.ListSessionsAsync();
             var existingSession = existingSessions
                 .FirstOrDefault(s => s.HostId == hostId && s.IsActive);
 
+            if (existingSession != null)
+            {
+                var existingKbps = existingSession.LaunchOptions?.BitrateKbps ?? 0;
+                var sameLaunch =
+                    existingKbps == desiredLaunch.BitrateKbps &&
+                    string.Equals(existingSession.Resolution, deviceSettings.Resolution, StringComparison.OrdinalIgnoreCase) &&
+                    string.Equals(existingSession.Fps, deviceSettings.FrameRate, StringComparison.OrdinalIgnoreCase) &&
+                    string.Equals(existingSession.StreamType, deviceSettings.StreamType, StringComparison.OrdinalIgnoreCase);
+
+                if (!sameLaunch)
+                {
+                    _logger.LogWarning(
+                        "Active session bitrate/settings mismatch (session={ExistingKbps}kbps, device={DesiredKbps}kbps). Recreating session.",
+                        existingKbps, desiredLaunch.BitrateKbps);
+                    await _sessionService.StopSessionAsync(existingSession.Id, HttpContext.RequestAborted);
+                    existingSession = null;
+                }
+            }
+
             RemoteSession _session;
             if (existingSession != null)
             {
-                // 返回已存在的活跃 session
                 _session = existingSession;
             }
             else
             {
-                // 创建新的 session
-                var deviceSettings = await _deviceSettingsService.GetEffectiveSettingsAsync(userId, _device.Id, HttpContext.RequestAborted);
-
                 var sessionOptions = new SessionStartOptions
                 {
                     Resolution = deviceSettings.Resolution,
                     Fps = deviceSettings.FrameRate,
                     Quality = deviceSettings.Quality,
-                    Bitrate = deviceSettings.Bitrate,
+                    // 写入解析后的明确 kbps，避免 "0"/default 在 RP-StartBitrate 与 LaunchSpec 分叉
+                    Bitrate = desiredLaunch.BitrateKbps.ToString(CultureInfo.InvariantCulture),
                     StreamType = deviceSettings.StreamType,
                     AutoStartStream = true,
                     AutoConnectController = true
                 };
+
+                _logger.LogInformation(
+                    "Starting session with device bitrate settings: rawBitrate={RawBitrate} quality={Quality} → {BitrateKbps}kbps",
+                    deviceSettings.Bitrate, deviceSettings.Quality, desiredLaunch.BitrateKbps);
 
                 _session = await _sessionService.StartSessionAsync(
                     _device.IpAddress,

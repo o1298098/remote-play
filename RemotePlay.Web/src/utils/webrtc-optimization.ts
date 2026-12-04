@@ -159,57 +159,19 @@ export function optimizeVideoForLowLatency(
     video.muted = true
   }
 
-  let lastBufferCheck = 0
-  const bufferCheckInterval = 33
-  const maxBufferTime = 0.03
-  const keepBufferTime = 0.005
   const enableRateCatchUp = options?.enablePlaybackRateCatchUp ?? false
   let catchUpUntil = 0
-
-  const checkBufferAndOptimize = () => {
-    // WebRTC 的 MediaStream 不是可 seek 媒体；强改 currentTime 会在 Chrome 上造成黑屏/闪烁
-    const isLiveStream = video.srcObject instanceof MediaStream
-    if (!isLiveStream && video.buffered && video.buffered.length > 0) {
-      const bufferedEnd = video.buffered.end(video.buffered.length - 1)
-      const currentTime = video.currentTime
-      const bufferAhead = bufferedEnd - currentTime
-
-      if (bufferAhead > maxBufferTime && currentTime > 0.01) {
-        const targetTime = bufferedEnd - keepBufferTime
-        if (targetTime > currentTime && targetTime < bufferedEnd) {
-          try {
-            video.currentTime = targetTime
-            if (lastBufferCheck % 30 === 0) {
-              console.log(
-                `⚡ 零缓冲优化: ${(bufferAhead * 1000).toFixed(0)}ms -> ${(keepBufferTime * 1000).toFixed(0)}ms`
-              )
-            }
-          } catch {
-            // ignore
-          }
-        }
-      }
-
-      if (lastBufferCheck % 60 === 0) {
-        console.log(`📊 视频缓冲: ${(bufferAhead * 1000).toFixed(0)}ms`)
-      }
-    }
-
-    if (enableRateCatchUp && performance.now() > catchUpUntil && video.playbackRate !== 1) {
-      video.playbackRate = 1
-      video.defaultPlaybackRate = 1
-    }
-
-    lastBufferCheck++
-  }
-
-  const bufferMonitor = setInterval(checkBufferAndOptimize, bufferCheckInterval)
+  // WebRTC MediaStream 不可 seek；不再启动 33ms 空转定时器占用主线程
+  const isLiveStream = () => video.srcObject instanceof MediaStream
 
   ;(video as any).__psrpCatchUpLatency = (jitterBufferMs: number | null) => {
     if (!enableRateCatchUp || jitterBufferMs == null || !Number.isFinite(jitterBufferMs)) {
       return
     }
-    // Safari：缓冲偏高时短暂加速，把积压追上；阈值偏保守，避免音画撕裂感（音频已分离）
+    if (isLiveStream() && !enableRateCatchUp) {
+      return
+    }
+    // Safari：缓冲偏高时短暂加速，把积压追上
     if (jitterBufferMs >= 80) {
       const rate = jitterBufferMs >= 200 ? 1.12 : 1.06
       video.playbackRate = rate
@@ -222,7 +184,6 @@ export function optimizeVideoForLowLatency(
   }
 
   return () => {
-    clearInterval(bufferMonitor)
     try {
       video.playbackRate = 1
       video.defaultPlaybackRate = 1
@@ -303,9 +264,9 @@ export function createAdaptiveJitterTargetController(options?: {
   maxMs?: number
   initialMs?: number
 }): AdaptiveJitterTargetController {
-  const minMs = options?.minMs ?? 60
-  const maxMs = options?.maxMs ?? 180
-  const initialMs = Math.min(maxMs, Math.max(minMs, options?.initialMs ?? 120))
+  const minMs = options?.minMs ?? 40
+  const maxMs = options?.maxMs ?? 80
+  const initialMs = Math.min(maxMs, Math.max(minMs, options?.initialMs ?? 60))
   let targetMs = initialMs
   let lastAppliedMs = initialMs
   let stableTicks = 0

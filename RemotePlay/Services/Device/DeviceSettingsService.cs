@@ -151,7 +151,15 @@ namespace RemotePlay.Services.Device
                 c => NormalizeConfigValue(c.ConfigValue));
 
             var settings = BuildDeviceSettingsFromDictionary(values);
-            ApplyDefaultValues(settings, null);
+            // 必须带上 options：否则 quality→bitrate 映射不会发生，1080p 会落到预设 15000，
+            // 设备里选的 50M/100M 在建会话时等于没生效。
+            var options = await LoadDeviceSettingOptionsAsync(cancellationToken);
+            ApplyDefaultValues(settings, options);
+
+            _logger.LogInformation(
+                "Effective device streaming settings: device={DeviceId} resolution={Resolution} fps={Fps} bitrate={Bitrate} quality={Quality} streamType={StreamType}",
+                deviceId, settings.Resolution, settings.FrameRate, settings.Bitrate, settings.Quality, settings.StreamType);
+
             return settings;
         }
 

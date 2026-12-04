@@ -25,10 +25,12 @@ namespace RemotePlay.Services.Streaming.AV
         private readonly Dictionary<ushort, byte[]> _buffer = new();
         private readonly object _lock = new();
 
-        private const int JITTER_MIN = 6;
+        // 直播低延迟：启动预缓冲尽量小；之后下一方到齐即发
+        private const int JITTER_MIN = 1;
         private const int JITTER_MAX = 256;
         private const int MAX_SKIP = 20;
         private const int EXTREME_JUMP_THRESHOLD = 50;
+        private bool _startedOutputting;
 
         public AudioReceiver(ILogger<AudioReceiver>? logger = null)
         {
@@ -112,7 +114,7 @@ namespace RemotePlay.Services.Streaming.AV
         {
             lock (_lock)
             {
-                if (_buffer.Count < JITTER_MIN)
+                if (!_startedOutputting && _buffer.Count < JITTER_MIN)
                     return;
 
                 const int MAX_OUTPUT_PER_FLUSH = 10;
@@ -127,6 +129,7 @@ namespace RemotePlay.Services.Streaming.AV
 
                     _nextExpected = (ushort)((_nextExpected + 1) & 0xFFFF);
                     outputCount++;
+                    _startedOutputting = true;
                 }
 
                 if (_buffer.Count == 0)

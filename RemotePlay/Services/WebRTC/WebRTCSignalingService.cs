@@ -206,40 +206,11 @@ namespace RemotePlay.Services.WebRTC
                     }
                 };
 
-                var offer = peerConnection.createOffer();
-                await peerConnection.setLocalDescription(offer);
-
-                var tcs = new TaskCompletionSource<bool>();
+                // Trickle ICE：先注册 candidate 回调，再 setLocalDescription；Offer 立即返回，不等待 gathering
                 int candidateCount = 0;
                 int hostCandidateCount = 0;
                 int srflxCandidateCount = 0;
                 int relayCandidateCount = 0;
-                bool gatheringComplete = false;
-                bool hasTurnServers = turnServers.Count > 0;
-                bool isForceUseTurn = webrtcConfig.ForceUseTurn && hasTurnServers;
-                var startTime = DateTime.UtcNow;
-                const int minWaitTimeForTurnMs = 2000;
-
-                bool CheckAndCompleteEarly()
-                {
-                    if (!hasTurnServers || gatheringComplete || relayCandidateCount < 1)
-                        return false;
-
-                    var elapsedMs = (DateTime.UtcNow - startTime).TotalMilliseconds;
-                    if (elapsedMs < minWaitTimeForTurnMs)
-                        return false;
-
-                    bool canEarlyComplete = elapsedMs >= minWaitTimeForTurnMs && relayCandidateCount >= 1;
-
-                    if (canEarlyComplete)
-                    {
-                        gatheringComplete = true;
-                        tcs.TrySetResult(true);
-                        return true;
-                    }
-
-                    return false;
-                }
 
                 peerConnection.onicecandidate += (candidate) =>
                 {
@@ -253,10 +224,7 @@ namespace RemotePlay.Services.WebRTC
                         else if (candidateStr.Contains("typ srflx"))
                             srflxCandidateCount++;
                         else if (candidateStr.Contains("typ relay"))
-                        {
                             relayCandidateCount++;
-                            CheckAndCompleteEarly();
-                        }
                         
                         try { peerConnection.addLocalIceCandidate(candidate); }
                         catch { }
@@ -282,84 +250,22 @@ namespace RemotePlay.Services.WebRTC
                     }
                     else
                     {
-                        gatheringComplete = true;
-                        tcs.TrySetResult(true);
+                        _logger.LogInformation(
+                            "ICE gathering complete: {Count} candidates (host={Host}, srflx={Srflx}, relay={Relay})",
+                            candidateCount, hostCandidateCount, srflxCandidateCount, relayCandidateCount);
                     }
                 };
 
-                int baseTimeoutMs = isForceUseTurn ? 15000 : (hasTurnServers ? 10000 : 2000);
-                int waitTimeoutMs = baseTimeoutMs + (turnServers.Count * 3000);
-                
-                if (hasTurnServers)
-                {
-                    const int checkIntervalMs = 500;
-                    var remainingTime = waitTimeoutMs;
-                    
-                    while (!gatheringComplete && remainingTime > 0)
-                    {
-                        var checkDelay = Math.Min(checkIntervalMs, remainingTime);
-                        await Task.WhenAny(tcs.Task, Task.Delay(checkDelay));
-                        
-                        if (tcs.Task.IsCompleted)
-                        {
-                            break;
-                        }
-                        
-                        if (CheckAndCompleteEarly())
-                        {
-                            break;
-                        }
-                        
-                        remainingTime -= checkDelay;
-                    }
-                }
-                else
-                {
-                    await Task.WhenAny(tcs.Task, Task.Delay(waitTimeoutMs));
-                }
+                var offer = peerConnection.createOffer();
+                await peerConnection.setLocalDescription(offer);
 
-                if (!gatheringComplete)
-                {
-                    _logger.LogWarning("ICE gathering incomplete (waited {Timeout}ms), collected {Count} candidates (host={Host}, srflx={Srflx}, relay={Relay})", 
-                        waitTimeoutMs, candidateCount, hostCandidateCount, srflxCandidateCount, relayCandidateCount);
-                    
-                    if (hasTurnServers)
-                    {
-                        if (relayCandidateCount == 0)
-                        {
-                            _logger.LogWarning("{TurnCount} TURN servers configured but no relay candidates were gathered", turnServers.Count);
-                        }
-                        else if (relayCandidateCount < turnServers.Count)
-                        {
-                            _logger.LogWarning("{TurnCount} TURN servers configured but only {RelayCount} relay candidates were gathered", 
-                                turnServers.Count, relayCandidateCount);
-                        }
-                        
-                        if (isForceUseTurn && relayCandidateCount == 0)
-                        {
-                            _logger.LogError("Force-TURN mode is enabled but no relay candidates were gathered; ICE connection will fail");
-                            _logger.LogError("Possible causes: wrong TURN URL/username/password, server unreachable, unsupported protocol, or insufficient wait time");
-                            _logger.LogError("Configured TURN servers: {Count}", turnServers.Count);
-                            foreach (var turn in turnServers)
-                            {
-                                _logger.LogError("   - URL: {Url}, Username: {Username}", 
-                                    turn.Url, string.IsNullOrWhiteSpace(turn.Username) ? "none" : "set");
-                            }
-                        }
-                    }
-                }
-                else if (isForceUseTurn && relayCandidateCount == 0)
-                {
-                    _logger.LogError("Force-TURN mode is enabled but ICE gathering completed with no relay candidates");
-                }
-                else if (isForceUseTurn && relayCandidateCount < turnServers.Count)
-                {
-                    _logger.LogWarning("Force-TURN mode: ICE gathering completed with only {RelayCount}/{TurnCount} relay candidates", 
-                        relayCandidateCount, turnServers.Count);
-                }
+                _logger.LogInformation(
+                    "WebRTC Offer ready (trickle ICE): SessionId={SessionId}, TURN={TurnCount}, ForceTurn={ForceTurn}",
+                    sessionId, turnServers.Count, webrtcConfig.ForceUseTurn);
 
                 var finalSdp = OptimizeSdpForLowLatency(peerConnection.localDescription.sdp.ToString());
                 finalSdp = ApplyPublicIpToSdp(finalSdp, webrtcConfig.PublicIp);
+                // candidate 行重排对 ICE 选路无效，保留调用以兼容配置开关，但不再依赖其作为优化手段
                 finalSdp = PrioritizeLanCandidates(finalSdp, preferLanCandidatesOverride ?? webrtcConfig.PreferLanCandidates);
 
                 return (sessionId, finalSdp);
@@ -431,6 +337,9 @@ namespace RemotePlay.Services.WebRTC
                 {
                     _logger.LogWarning("No m=audio line found in Answer SDP");
                 }
+
+                // SIPSorcery AreMatch 要求 rtpmap 字符串完全一致；Chrome 偶发答 HEVC，本地 Offer 是 H265
+                answerSdp = NormalizeAnswerVideoCodecNames(answerSdp);
 
                 var answer = new RTCSessionDescriptionInit
                 {
@@ -582,11 +491,11 @@ namespace RemotePlay.Services.WebRTC
                             _logger.LogWarning("Video incompatible, but signaling state changed to {Signaling}; allowing connection to continue", signalingState);
                             return true;
                         }
-                        else
-                        {
-                            _logger.LogError("Video incompatible and Answer was not applied, signaling state: {Signaling}", signalingState);
-                            return true;
-                        }
+
+                        _logger.LogError(
+                            "Video incompatible and Answer was not applied, signaling state: {Signaling}; rejecting Answer",
+                            signalingState);
+                        return false;
                     }
                     else if (result == SetDescriptionResultEnum.AudioIncompatible)
                     {

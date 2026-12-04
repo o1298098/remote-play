@@ -8,6 +8,11 @@ export type RemoteAudioController = {
   attachStream: (stream: MediaStream) => void
   unlock: () => Promise<void>
   resume: () => Promise<boolean>
+  /**
+   * 按音频 inbound-rtp 区间平均 JB 等待追赶积压。
+   * 音视频分轨后 Chrome 音频缓冲会慢慢堆高，表现为「玩久了声音延后」。
+   */
+  catchUpLatency: (jitterBufferMs: number | null) => void
   dispose: () => void
 }
 
@@ -99,12 +104,31 @@ export function createRemoteAudioController(): RemoteAudioController {
     })
   }
 
+  let catchUpUntil = 0
+  const catchUpLatency = (jitterBufferMs: number | null) => {
+    if (disposed || jitterBufferMs == null || !Number.isFinite(jitterBufferMs)) {
+      return
+    }
+    // 阈值高于视频：音频略超实时播放即可消化积压，音高变化不明显
+    if (jitterBufferMs >= 60) {
+      const rate = jitterBufferMs >= 160 ? 1.08 : 1.04
+      audio.playbackRate = rate
+      audio.defaultPlaybackRate = rate
+      catchUpUntil = performance.now() + Math.min(2000, jitterBufferMs * 3)
+    } else if (jitterBufferMs < 35 && performance.now() > catchUpUntil) {
+      audio.playbackRate = 1
+      audio.defaultPlaybackRate = 1
+    }
+  }
+
   const dispose = () => {
     if (disposed) return
     disposed = true
     gestureCleanup?.()
     gestureCleanup = null
     try {
+      audio.playbackRate = 1
+      audio.defaultPlaybackRate = 1
       audio.pause()
       audio.srcObject = null
       audio.remove()
@@ -113,5 +137,5 @@ export function createRemoteAudioController(): RemoteAudioController {
     }
   }
 
-  return { element: audio, attachStream, unlock, resume, dispose }
+  return { element: audio, attachStream, unlock, resume, catchUpLatency, dispose }
 }

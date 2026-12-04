@@ -4,24 +4,22 @@ using System.Threading;
 using System.Threading.Channels;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
+using RemotePlay.Services.Streaming.Receiver.Rtp;
 using SIPSorcery.Net;
 
 namespace RemotePlay.Services.Streaming.Receiver.Video
 {
     /// <summary>
-    /// WebRTC 视频发送管道：单线程按序发送，任何丢帧都进入"等待 IDR"状态，直到收到关键帧才恢复发送。
+    /// WebRTC 视频发送管道：短队列 + pacing + 可选 RTP 分包/RTX 缓存。
     /// </summary>
     internal sealed class VideoPipeline : IDisposable
     {
-        // 上游（重排/FEC）偶尔会一次性吐出多帧，队列太小会把短暂突发误判为发送瓶颈
-        private const int QUEUE_CAPACITY = 30;
+        // deadline-first：组帧后仅保留 1–3 帧，避免积压成秒级延迟
+        private const int QUEUE_CAPACITY = 3;
         private static readonly TimeSpan SlowSendThreshold = TimeSpan.FromMilliseconds(50);
-        /// <summary>队列等待超过该阈值时打 Warning，帮助对照客户端周期性缓冲上涨。</summary>
-        private static readonly TimeSpan HighQueueAgeThreshold = TimeSpan.FromMilliseconds(80);
+        private static readonly TimeSpan HighQueueAgeThreshold = TimeSpan.FromMilliseconds(40);
         private const uint VIDEO_CLOCK_RATE = 90000;
         private const uint DEFAULT_FRAME_DURATION = VIDEO_CLOCK_RATE / 60;
-        private const uint MIN_FRAME_DURATION = VIDEO_CLOCK_RATE / 240;
-        private const uint MAX_FRAME_DURATION = VIDEO_CLOCK_RATE;
         private static readonly TimeSpan KeyframeRetryInterval = TimeSpan.FromSeconds(1);
         private static readonly TimeSpan MaxWaitForIdr = TimeSpan.FromSeconds(5);
         private static readonly TimeSpan StatsLogInterval = TimeSpan.FromSeconds(5);
@@ -32,13 +30,14 @@ namespace RemotePlay.Services.Streaming.Receiver.Video
         private readonly CancellationTokenSource _cts = new();
         private readonly Task _sendTask;
         private readonly object _stateLock = new();
+        private readonly RtpPacketCache _rtpCache = new(256, TimeSpan.FromMilliseconds(150));
+        private VideoRtpPacketizer? _packetizer;
 
         private volatile bool _isHevc;
         private volatile bool _waitingForIdr = true;
         private long _waitingSinceTicks;
         private long _lastKeyframeRequestTicks;
 
-        private long _lastSentArrivalTicks;
         private long _frameIndex;
         private long _sentCount;
         private long _failedCount;
@@ -46,6 +45,11 @@ namespace RemotePlay.Services.Streaming.Receiver.Video
         private long _lastStatsLogTicks;
         private long _lastSlowSendLogTicks;
         private long _lastHighQueueAgeLogTicks;
+        private long _pacingBudgetBytes;
+        private long _lastPacingTicks;
+        // 默认按局域网高码率预留；过低会在 4K/高码率 IDR 时把发送线程拖死 → 超时丢 P → HEVC 楔死
+        private int _pacingBitrateBps = 80_000_000;
+        private int _consecutiveDeadlineDrops;
 
         // 诊断窗口统计（除 _windowIdrReceived 外只在发送线程中读写）
         private long _windowIdrReceived;
@@ -66,7 +70,13 @@ namespace RemotePlay.Services.Streaming.Receiver.Video
         private Func<string>? _diagnosticsSuffix;
         private Action<VideoSendWindowStats>? _onWindowStats;
 
-        public VideoPipeline(ILogger? logger, RTCPeerConnection peerConnection, string codec)
+        public VideoPipeline(
+            ILogger? logger,
+            RTCPeerConnection peerConnection,
+            string codec,
+            uint videoSsrc = 0,
+            int payloadType = 96,
+            int? rtxPayloadType = null)
         {
             _logger = logger;
             _peerConnection = peerConnection ?? throw new ArgumentNullException(nameof(peerConnection));
@@ -74,18 +84,49 @@ namespace RemotePlay.Services.Streaming.Receiver.Video
 
             _channel = Channel.CreateBounded<VideoFrame>(new BoundedChannelOptions(QUEUE_CAPACITY)
             {
-                FullMode = BoundedChannelFullMode.Wait,
-                SingleReader = false,
+                FullMode = BoundedChannelFullMode.DropOldest,
+                SingleReader = true,
                 SingleWriter = true
             });
 
+            uint ssrc = videoSsrc != 0
+                ? videoSsrc
+                : (uint)Random.Shared.Next(1, int.MaxValue);
+            _packetizer = new VideoRtpPacketizer(
+                peerConnection,
+                _rtpCache,
+                ssrc,
+                payloadType,
+                _isHevc,
+                rtxPayloadType);
+
             _waitingSinceTicks = Stopwatch.GetTimestamp();
+            _lastPacingTicks = _waitingSinceTicks;
             _sendTask = Task.Run(SendLoopAsync);
         }
 
         public void SetOnPacketSent(Action<long> callback) => _onPacketSent = callback;
 
         public void SetOnKeyframeRequest(Action callback) => _onKeyframeRequest = callback;
+
+        public void SetPacingBitrateBps(int bitrateBps)
+        {
+            if (bitrateBps > 0)
+            {
+                Interlocked.Exchange(ref _pacingBitrateBps, bitrateBps);
+            }
+        }
+
+        public void ConfigureRtp(int payloadType, bool isHevc, int? rtxPayloadType = null)
+        {
+            _isHevc = isHevc;
+            _packetizer?.SetCodec(isHevc);
+            _packetizer?.SetPayloadType(payloadType);
+            _packetizer?.SetRtxPayloadType(rtxPayloadType);
+        }
+
+        public bool TryRetransmit(ushort sequenceNumber) =>
+            _packetizer?.TryRetransmit(sequenceNumber) ?? false;
 
         /// <summary>
         /// 附加到周期性诊断日志末尾的额外信息（例如 RTCP 统计）
@@ -101,12 +142,14 @@ namespace RemotePlay.Services.Streaming.Receiver.Video
         {
             var normalized = codec?.Trim().ToLowerInvariant();
             _isHevc = normalized is "hevc" or "h265";
+            _packetizer?.SetCodec(_isHevc);
         }
 
         /// <summary>
-        /// 强制进入等待 IDR 状态（例如切换接收器后），并请求关键帧。
+        /// 强制进入等待 IDR 状态（例如切换接收器后）。
+        /// requestKeyframe=false 用于上层已在发送 IDRREQUEST 时，避免回调递归。
         /// </summary>
-        public void EnterWaitForIdr(string reason)
+        public void EnterWaitForIdr(string reason, bool requestKeyframe = true)
         {
             lock (_stateLock)
             {
@@ -116,7 +159,10 @@ namespace RemotePlay.Services.Streaming.Receiver.Video
                     _waitingSinceTicks = Stopwatch.GetTimestamp();
                 }
             }
-            RequestKeyframe(reason, force: true);
+            if (requestKeyframe)
+            {
+                RequestKeyframe(reason, force: true);
+            }
         }
 
         /// <summary>
@@ -142,13 +188,22 @@ namespace RemotePlay.Services.Streaming.Receiver.Video
                 if (_waitingForIdr && !isIdr)
                 {
                     Interlocked.Increment(ref _droppedCount);
-                    if (Stopwatch.GetElapsedTime(_waitingSinceTicks, now) > MaxWaitForIdr)
+                    var waited = Stopwatch.GetElapsedTime(_waitingSinceTicks, now);
+                    // H.264 超时后可尝试恢复；HEVC 解码器一旦吃到坏 P 帧会直接楔死到黑屏，必须等到 IRAP
+                    if (!_isHevc && waited > MaxWaitForIdr)
                     {
-                        _logger?.LogWarning("⚠️ No keyframe after waiting {Seconds}s for IDR, resuming non-key frames", MaxWaitForIdr.TotalSeconds);
+                        _logger?.LogWarning("⚠️ No keyframe after waiting {Seconds}s for IDR, resuming non-key frames (H264)", MaxWaitForIdr.TotalSeconds);
                         _waitingForIdr = false;
                     }
                     else
                     {
+                        if (_isHevc && waited > MaxWaitForIdr &&
+                            Stopwatch.GetElapsedTime(_lastKeyframeRequestTicks == 0 ? _waitingSinceTicks : _lastKeyframeRequestTicks, now) > KeyframeRetryInterval)
+                        {
+                            _logger?.LogWarning(
+                                "⚠️ Still waiting for HEVC IRAP after {Seconds:F0}s; keep dropping P-frames and retry keyframe",
+                                waited.TotalSeconds);
+                        }
                         RequestKeyframe("waiting-for-idr", force: false);
                         return false;
                     }
@@ -175,7 +230,7 @@ namespace RemotePlay.Services.Streaming.Receiver.Video
                     return true;
                 }
 
-                // 队列已满：丢弃当前帧并进入等待 IDR，避免把断链的 P 帧送给解码器
+                // DropOldest 理论上 TryWrite 仍应成功；若失败则丢帧并等 IDR
                 Interlocked.Increment(ref _droppedCount);
                 _waitingForIdr = true;
                 _waitingSinceTicks = now;
@@ -225,7 +280,8 @@ namespace RemotePlay.Services.Streaming.Receiver.Video
                         continue;
                     }
 
-                    uint duration = ComputeDuration(frame.ArrivalTicks);
+                    // 使用固定 60fps RTP cadence，避免把到达抖动写进媒体时钟
+                    uint duration = DEFAULT_FRAME_DURATION;
                     try
                     {
                         long sendStart = Stopwatch.GetTimestamp();
@@ -234,8 +290,32 @@ namespace RemotePlay.Services.Streaming.Receiver.Video
                             : 0;
                         int queueDepth = _channel.Reader.Count;
 
-                        // SendVideo 的第一个参数是"本帧到下一帧的时长"，SIPSorcery 用当前时间戳发送本帧后再累加该值
-                        _peerConnection.SendVideo(duration, frame.Data);
+                        // 超时丢弃过期 P 帧；连续多次才进 wait-IDR，避免单次发送尖峰就把整路冻住
+                        const double deadlineMs = 150;
+                        if (queueAgeMs > deadlineMs && !frame.IsIdr)
+                        {
+                            Interlocked.Increment(ref _droppedCount);
+                            _consecutiveDeadlineDrops++;
+                            if (_consecutiveDeadlineDrops >= 3)
+                            {
+                                EnterWaitForIdr("frame-deadline-exceeded");
+                                _consecutiveDeadlineDrops = 0;
+                            }
+                            continue;
+                        }
+
+                        _consecutiveDeadlineDrops = 0;
+                        await PaceAsync(frame.Data.Length, _cts.Token);
+
+                        if (_packetizer != null)
+                        {
+                            _packetizer.SendFrame(frame.Data, duration);
+                        }
+                        else
+                        {
+                            _peerConnection.SendVideo(duration, frame.Data);
+                        }
+
                         Interlocked.Increment(ref _sentCount);
                         _onPacketSent?.Invoke(frame.FrameIndex);
 
@@ -285,17 +365,35 @@ namespace RemotePlay.Services.Streaming.Receiver.Video
             }
         }
 
-        private uint ComputeDuration(long arrivalTicks)
+        private async Task PaceAsync(int frameBytes, CancellationToken ct)
         {
-            long previous = _lastSentArrivalTicks;
-            _lastSentArrivalTicks = arrivalTicks;
-            if (previous == 0)
+            long now = Stopwatch.GetTimestamp();
+            long last = Interlocked.Read(ref _lastPacingTicks);
+            double elapsedSec = last > 0 ? Stopwatch.GetElapsedTime(last, now).TotalSeconds : 0;
+            Interlocked.Exchange(ref _lastPacingTicks, now);
+
+            int bitrate = Math.Max(500_000, Volatile.Read(ref _pacingBitrateBps));
+            long budget = Interlocked.Read(ref _pacingBudgetBytes);
+            budget += (long)(bitrate / 8.0 * Math.Min(elapsedSec, 0.25));
+            // 最多积 40ms 突发额度
+            long maxBurst = bitrate / 8 / 25;
+            if (budget > maxBurst)
             {
-                return DEFAULT_FRAME_DURATION;
+                budget = maxBurst;
             }
 
-            double rtpUnits = Stopwatch.GetElapsedTime(previous, arrivalTicks).TotalSeconds * VIDEO_CLOCK_RATE;
-            return (uint)Math.Clamp(rtpUnits, MIN_FRAME_DURATION, MAX_FRAME_DURATION);
+            budget -= frameBytes;
+            Interlocked.Exchange(ref _pacingBudgetBytes, budget);
+            if (budget >= 0)
+            {
+                return;
+            }
+
+            double waitSec = (-budget) * 8.0 / bitrate;
+            // 单次 pacing 等待过长会拖垮 60fps 发送环；宁可略突发也不要堆队列
+            int waitMs = (int)Math.Clamp(waitSec * 1000.0, 1, 8);
+            await Task.Delay(waitMs, ct);
+            Interlocked.Exchange(ref _pacingBudgetBytes, 0);
         }
 
         private void LogStatsIfDue()

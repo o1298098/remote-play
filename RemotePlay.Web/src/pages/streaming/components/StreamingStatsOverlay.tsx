@@ -112,6 +112,38 @@ export function StreamingStatsOverlay({ stats }: StreamingStatsOverlayProps) {
           <span className="text-white/60">{t('streaming.monitor.labels.presentFps')}</span>
           <span>{formatFps(t, stats?.presentFps ?? null)}</span>
         </div>
+        <div className="flex items-center justify-between">
+          <span className="text-white/60">Loss</span>
+          <span>
+            {stats?.packetLossPct == null ? '--' : `${stats.packetLossPct.toFixed(1)}%`}
+          </span>
+        </div>
+        <div className="flex items-center justify-between">
+          <span className="text-white/60">NACK/PLI</span>
+          <span>
+            {(stats?.nackCountDelta ?? '--')}/{(stats?.pliCountDelta ?? '--')}
+          </span>
+        </div>
+        <div className="flex items-center justify-between">
+          <span className="text-white/60">Freeze/Drop</span>
+          <span>
+            {(stats?.freezeCountDelta ?? '--')}/{(stats?.framesDroppedDelta ?? '--')}
+          </span>
+        </div>
+        <div className="flex items-center justify-between">
+          <span className="text-white/60">Path</span>
+          <span>
+            {[stats?.selectedCandidateType, stats?.selectedCandidateProtocol]
+              .filter(Boolean)
+              .join('/') || '--'}
+          </span>
+        </div>
+        <div className="flex items-center justify-between">
+          <span className="text-white/60">Codec</span>
+          <span className="truncate max-w-[120px]" title={stats?.codec ?? undefined}>
+            {stats?.codec?.replace(/^video\//i, '') ?? '--'}
+          </span>
+        </div>
         <div className="w-full overflow-hidden">
           <FrameCountChart
             data={stats?.frameCountHistory ?? []}

@@ -50,7 +50,15 @@ namespace RemotePlay.Services.Streaming.Receiver
         private int _audioPacketCount;
         private DateTime _startTime = DateTime.UtcNow;
         
-        private DateTime _lastAudioPacketTime = DateTime.UtcNow;
+        /// <summary>最近一次真实主机音频包发送时间（不含静音 keepalive）。</summary>
+        private DateTime _lastRealAudioPacketTime = DateTime.UtcNow;
+        /// <summary>最近一次任意音频 RTP（真实或静音）发送时间。</summary>
+        private DateTime _lastAnyAudioPacketTime = DateTime.UtcNow;
+        private const int DisconnectGraceSeconds = 5;
+        private const int IceRestartGraceMs = 3000;
+        private CancellationTokenSource? _disconnectGraceCts;
+        private CancellationTokenSource? _iceRestartGraceCts;
+        private readonly object _connectionRecoveryLock = new();
         
         // 日志限流：避免重复警告日志洗版
         private DateTime _lastVideoPipelineWarningTime = DateTime.MinValue;
@@ -84,7 +92,8 @@ namespace RemotePlay.Services.Streaming.Receiver
         private const int AUDIO_RESYNC_FRAMES = 1; // 重置后跳过1帧以重新同步（减少音频中断）
         
         private const uint AUDIO_CLOCK_RATE = 48000; // OPUS 音频时钟频率
-        private const int RTP_SOCKET_BUFFER_SIZE = 4 << 20;
+        // 约 512KB：足够装下一个大 IDR 突发，又不至于在内核里积压数秒
+        private const int RTP_SOCKET_BUFFER_SIZE = 512 * 1024;
         
         // ✅ 协商后的动态负载类型（默认 H264=96, HEVC=97，协商成功后将覆盖）
         private int _negotiatedPtH264 = 96;
@@ -92,6 +101,8 @@ namespace RemotePlay.Services.Streaming.Receiver
         
         private VideoPipeline? _videoPipeline;
         private readonly object _videoPipelineLock = new();
+        /// <summary>主机目标码率对应的 pacing 地板（bps），避免 TWCC 把发送拖慢。</summary>
+        private int _targetPacingBitrateBps = 40_000_000;
         
         public event EventHandler? OnDisconnected;
         
@@ -160,8 +171,9 @@ namespace RemotePlay.Services.Streaming.Receiver
                 {
                     LogNegotiatedRtcpFeedback();
 
-                    // ✅ 解析 SDP，获取浏览器协商的 H264/HEVC Payload Type
+                    // ✅ 解析 SDP：Answer 选中的编码 + 双方 Payload Type
                     TryDetectNegotiatedVideoPayloadTypes();
+                    TryApplySelectedVideoCodecFromAnswer();
                     
                     // ✅ 检测浏览器实际选择的音频编解码器
                     DetectSelectedAudioCodec();
@@ -171,23 +183,32 @@ namespace RemotePlay.Services.Streaming.Receiver
                 _logger.LogInformation("🔍 Connection established, initializing video pipeline: _videoTrack={Track}, _peerConnection={Pc}", 
                     _videoTrack != null, _peerConnection != null);
                     InitializeVideoPipeline();
+                    SyncVideoSendFormat("connection-established");
                 _logger.LogInformation("🔍 Video pipeline initialization done: _videoPipeline={Pipeline}", _videoPipeline != null);
                     ApplyZeroPlayoutDelayHints();
                     
                     // ✅ 启动连接保活机制
                     StartKeepalive();
                 }
-                else if (state == RTCPeerConnectionState.failed || 
-                    state == RTCPeerConnectionState.disconnected ||
+                else if (state == RTCPeerConnectionState.failed ||
                     state == RTCPeerConnectionState.closed)
                 {
+                    CancelDisconnectGrace();
                     _logger.LogWarning("⚠️ WebRTC connection lost: {State}", state);
-                    // ✅ 停止保活机制
                     StopKeepalive();
                     OnDisconnected?.Invoke(this, EventArgs.Empty);
                 }
+                else if (state == RTCPeerConnectionState.disconnected)
+                {
+                    // disconnected 常短暂可恢复；宽限期内保留会话以便 ICE Restart
+                    _logger.LogWarning("⚠️ WebRTC temporarily disconnected; starting {Seconds}s grace period",
+                        DisconnectGraceSeconds);
+                    StopKeepalive();
+                    ScheduleDisconnectGrace();
+                }
                 else if (state == RTCPeerConnectionState.connected)
                 {
+                    CancelDisconnectGrace();
                     // ✅ 连接恢复时，如果之前是断开状态，可能需要请求关键帧
                     // 这可以处理网络中断后的恢复场景
                     if (_cachedConnectionState == RTCPeerConnectionState.disconnected ||
@@ -212,39 +233,25 @@ namespace RemotePlay.Services.Streaming.Receiver
                     _logger.LogWarning("⚠️ ICE connected but connectionState is still new; video sending may be affected");
                 }
                 
-                // ✅ 如果 ICE 断开，延迟后尝试 ICE Restart（避免短暂抖动）
+                // ICE 断开：宽限后由信令层统一编排 restartIce + Offer（不再双路径抢跑）
                 if (state == RTCIceConnectionState.disconnected || 
                     state == RTCIceConnectionState.failed)
                 {
-                    _logger.LogWarning("⚠️ ICE disconnected: {State}, will attempt ICE restart after a delay", state);
+                    _logger.LogWarning("⚠️ ICE disconnected: {State}, will request ICE restart after grace", state);
                     StopKeepalive();
-                    
-                    // ✅ 延迟触发 ICE Restart（避免短暂抖动，disconnected 持续 > 10秒才触发）
-                    _ = Task.Run(async () =>
-                    {
-                        await Task.Delay(10000); // 等待 10 秒
-                        
-                        // ✅ 再次检查状态，确认仍然断开
-                        if (_peerConnection != null && !_disposed)
-                        {
-                            var currentIceState = _peerConnection.iceConnectionState;
-                            if (currentIceState == RTCIceConnectionState.disconnected || 
-                                currentIceState == RTCIceConnectionState.failed)
-                            {
-                                _logger.LogInformation("🔄 ICE still disconnected, triggering ICE restart");
-                                OnIceRestartRequested?.Invoke(this, EventArgs.Empty);
-                            }
-                        }
-                    });
+                    ScheduleIceRestartRequest();
                 }
                 else if (state == RTCIceConnectionState.closed)
                 {
                     _logger.LogWarning("⚠️ ICE connection closed: {State}", state);
+                    CancelIceRestartRequest();
                     StopKeepalive();
                 }
                 else if (state == RTCIceConnectionState.connected &&
                          _peerConnection.connectionState == RTCPeerConnectionState.connected)
                 {
+                    CancelIceRestartRequest();
+                    CancelDisconnectGrace();
                     StartKeepalive();
                 }
             };
@@ -275,44 +282,34 @@ namespace RemotePlay.Services.Streaming.Receiver
         {
             try
             {
-                string sdp = "";
-                if (_peerConnection?.localDescription?.sdp != null)
+                // Answer 优先：浏览器最终选用的 PT；再补本地 Offer 里的映射
+                foreach (var sdpObj in new[] { _peerConnection?.remoteDescription?.sdp, _peerConnection?.localDescription?.sdp })
                 {
-                    sdp = _peerConnection.localDescription.sdp.ToString() ?? "";
-                }
-                // 若本地为空，尝试远端
-                if (string.IsNullOrWhiteSpace(sdp) && _peerConnection?.remoteDescription?.sdp != null)
-                {
-                    sdp = _peerConnection.remoteDescription.sdp.ToString() ?? "";
-                }
-                if (string.IsNullOrWhiteSpace(sdp))
-                {
-                    return;
-                }
-                
-                // 解析 a=rtpmap:<pt> H264/90000 或 H265/90000
-                var lines = sdp.Split('\n');
-                foreach (var raw in lines)
-                {
-                    var line = raw.Trim();
-                    if (!line.StartsWith("a=rtpmap:", StringComparison.OrdinalIgnoreCase))
+                    var sdp = sdpObj?.ToString() ?? "";
+                    if (string.IsNullOrWhiteSpace(sdp))
                         continue;
-                    
-                    // a=rtpmap:96 H264/90000
-                    var parts = line.Substring("a=rtpmap:".Length).Split(' ');
-                    if (parts.Length < 2) continue;
-                    if (!int.TryParse(parts[0], out var pt)) continue;
-                    
-                    var codecPart = parts[1].ToLowerInvariant();
-                    if (codecPart.StartsWith("h264/"))
+
+                    foreach (var raw in sdp.Split('\n'))
                     {
-                        _negotiatedPtH264 = pt;
-                        _logger.LogInformation("✅ Negotiated H264 PayloadType: {Pt}", pt);
-                    }
-                    else if (codecPart.StartsWith("h265/") || codecPart.StartsWith("hevc/"))
-                    {
-                        _negotiatedPtHevc = pt;
-                        _logger.LogInformation("✅ Negotiated HEVC PayloadType: {Pt}", pt);
+                        var line = raw.Trim();
+                        if (!line.StartsWith("a=rtpmap:", StringComparison.OrdinalIgnoreCase))
+                            continue;
+
+                        var parts = line.Substring("a=rtpmap:".Length).Split(' ');
+                        if (parts.Length < 2) continue;
+                        if (!int.TryParse(parts[0], out var pt)) continue;
+
+                        var codecPart = parts[1].ToLowerInvariant();
+                        if (codecPart.StartsWith("h264/"))
+                        {
+                            _negotiatedPtH264 = pt;
+                            _logger.LogInformation("✅ Negotiated H264 PayloadType: {Pt}", pt);
+                        }
+                        else if (codecPart.StartsWith("h265/") || codecPart.StartsWith("hevc/"))
+                        {
+                            _negotiatedPtHevc = pt;
+                            _logger.LogInformation("✅ Negotiated HEVC PayloadType: {Pt}", pt);
+                        }
                     }
                 }
             }
@@ -320,6 +317,86 @@ namespace RemotePlay.Services.Streaming.Receiver
             {
                 _logger.LogDebug(ex, "⚠️ Failed to parse video PayloadType, using defaults (H264=96, HEVC=97)");
             }
+        }
+
+        /// <summary>
+        /// 按 Answer 的 m=video 首选 PT 确定实际发送编码，避免仍按默认 h264 初始化 pipeline。
+        /// </summary>
+        private void TryApplySelectedVideoCodecFromAnswer()
+        {
+            try
+            {
+                var sdp = _peerConnection?.remoteDescription?.sdp?.ToString();
+                if (string.IsNullOrWhiteSpace(sdp))
+                    return;
+
+                string? selectedPt = null;
+                bool inVideo = false;
+                string? selectedCodec = null;
+
+                foreach (var raw in sdp.Split('\n'))
+                {
+                    var line = raw.Trim();
+                    if (line.StartsWith("m=video", StringComparison.OrdinalIgnoreCase))
+                    {
+                        inVideo = true;
+                        var parts = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                        if (parts.Length > 3)
+                            selectedPt = parts[3];
+                        continue;
+                    }
+
+                    if (line.StartsWith("m=", StringComparison.Ordinal))
+                    {
+                        inVideo = false;
+                        continue;
+                    }
+
+                    if (!inVideo || selectedPt == null || !line.StartsWith("a=rtpmap:", StringComparison.OrdinalIgnoreCase))
+                        continue;
+
+                    var parts2 = line.Substring("a=rtpmap:".Length).Split(' ', 2);
+                    if (parts2.Length < 2 || !string.Equals(parts2[0], selectedPt, StringComparison.Ordinal))
+                        continue;
+
+                    var codec = parts2[1].Split('/')[0].ToLowerInvariant();
+                    if (codec is "h265" or "hevc")
+                        selectedCodec = "hevc";
+                    else if (codec == "h264")
+                        selectedCodec = "h264";
+                    break;
+                }
+
+                if (selectedCodec != null && selectedCodec != _detectedVideoFormat)
+                {
+                    _logger.LogInformation(
+                        "📹 Answer selected video codec: {Old} -> {New} (PT={Pt})",
+                        _detectedVideoFormat, selectedCodec, selectedPt);
+                    _detectedVideoFormat = selectedCodec;
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "Failed to detect selected video codec from Answer");
+            }
+        }
+
+        /// <summary>
+        /// 将当前检测到的编码同步到发送 pipeline（PT + FU 分包模式）。
+        /// </summary>
+        private void SyncVideoSendFormat(string reason)
+        {
+            var pipeline = _videoPipeline;
+            if (pipeline == null)
+                return;
+
+            bool isHevc = _detectedVideoFormat.Contains("265", StringComparison.OrdinalIgnoreCase) ||
+                          _detectedVideoFormat.Contains("hevc", StringComparison.OrdinalIgnoreCase);
+            int mediaPt = isHevc ? _negotiatedPtHevc : _negotiatedPtH264;
+            pipeline.ConfigureRtp(mediaPt, isHevc, rtxPayloadType: null);
+            _logger.LogInformation(
+                "🔄 Video send format synced ({Reason}): codec={Codec}, pt={Pt}, hevc={IsHevc}",
+                reason, _detectedVideoFormat, mediaPt, isHevc);
         }
         
         /// <summary>
@@ -455,11 +532,14 @@ namespace RemotePlay.Services.Streaming.Receiver
             // 因此同时提供 H.264 和 HEVC 支持，让浏览器选择它支持的格式
             // Chrome 136+ 会选择 HEVC，旧版本浏览器会选择 H.264
             
+            // fmtp 写在 format 上，保证 Offer 与 SIPSorcery localDescription 一致
             var h264Format = new SDPAudioVideoMediaFormat(
                 SDPMediaTypesEnum.video,
                 96,
                 "H264",
-                90000
+                90000,
+                1,
+                "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f"
             );
             
             // ✅ 添加 HEVC 支持（Chrome 136+ 支持）
@@ -474,11 +554,12 @@ namespace RemotePlay.Services.Streaming.Receiver
             // Chrome 136+ 会选择 HEVC，旧版本浏览器会选择 H.264
             var videoFormats = BuildVideoFormats(h264Format, hevcFormat);
 
-            // playout-delay 扩展：协商后由 ApplyZeroPlayoutDelayHints 按偏好写入
+            // abs-send-time + playout-delay + TWCC
             var videoHeaderExtensions = new Dictionary<int, RTPHeaderExtension>
             {
                 { 1, new AbsSendTimeExtension(1) },
                 { 2, new PlayoutDelayExtension(2) },
+                { 3, new TransportWideCCExtension(3) },
             };
             var audioHeaderExtensions = new Dictionary<int, RTPHeaderExtension>
             {
@@ -552,11 +633,13 @@ namespace RemotePlay.Services.Streaming.Receiver
             if (_peerConnection?.remoteDescription != null)
             {
                 TryDetectNegotiatedVideoPayloadTypes();
+                TryApplySelectedVideoCodecFromAnswer();
                 DetectSelectedAudioCodec();
             }
 
             ApplyZeroPlayoutDelayHints();
             InitializeVideoPipeline();
+            SyncVideoSendFormat("answer-early-init");
         }
 
         /// <summary>
@@ -605,7 +688,17 @@ namespace RemotePlay.Services.Streaming.Receiver
 
                 try
                 {
-                    var pipeline = new VideoPipeline(_logger, _peerConnection, _detectedVideoFormat);
+                    bool isHevc = _detectedVideoFormat.Contains("265", StringComparison.OrdinalIgnoreCase) ||
+                                  _detectedVideoFormat.Contains("hevc", StringComparison.OrdinalIgnoreCase);
+                    int mediaPt = isHevc ? _negotiatedPtHevc : _negotiatedPtH264;
+                    // 未在 SIPSorcery track/SDP 正式注册 RTX PT；NACK 用原 PT 重传
+                    var pipeline = new VideoPipeline(
+                        _logger,
+                        _peerConnection,
+                        _detectedVideoFormat,
+                        _videoSsrc,
+                        mediaPt,
+                        rtxPayloadType: null);
                     pipeline.SetOnPacketSent(frameIndex =>
                     {
                         _latencyStats?.RecordPacketSent(_sessionId, "video", frameIndex);
@@ -632,10 +725,12 @@ namespace RemotePlay.Services.Streaming.Receiver
                             TimelineDriftMs = stats.TimelineDriftMs
                         });
                     });
+                    pipeline.SetPacingBitrateBps(_targetPacingBitrateBps);
                     _videoPipeline = pipeline;
 
-                    _logger.LogInformation("✅ Video send pipeline initialized (Codec={Codec}, H264 PT={H264}, HEVC PT={Hevc})",
-                        _detectedVideoFormat, _negotiatedPtH264, _negotiatedPtHevc);
+                    _logger.LogInformation(
+                        "✅ Video send pipeline initialized (Codec={Codec}, H264 PT={H264}, HEVC PT={Hevc}, pacingFloor={PacingMbps:F0}Mbps)",
+                        _detectedVideoFormat, _negotiatedPtH264, _negotiatedPtHevc, _targetPacingBitrateBps / 1_000_000.0);
                 }
                 catch (Exception ex)
                 {
@@ -657,6 +752,7 @@ namespace RemotePlay.Services.Streaming.Receiver
                     return;
                 }
 
+                // 过大的内核发送缓冲会隐藏拥塞并形成隐性排队；LAN 优先短缓冲 + pacing
                 socket.SendBufferSize = RTP_SOCKET_BUFFER_SIZE;
                 int effective = socket.SendBufferSize;
                 if (effective < RTP_SOCKET_BUFFER_SIZE)
@@ -668,6 +764,94 @@ namespace RemotePlay.Services.Streaming.Receiver
             catch (Exception ex)
             {
                 _logger.LogWarning(ex, "⚠️ Failed to set WebRTC RTP send buffer");
+            }
+        }
+
+        private void ScheduleDisconnectGrace()
+        {
+            CancellationTokenSource cts;
+            lock (_connectionRecoveryLock)
+            {
+                _disconnectGraceCts?.Cancel();
+                _disconnectGraceCts?.Dispose();
+                _disconnectGraceCts = new CancellationTokenSource();
+                cts = _disconnectGraceCts;
+            }
+
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    await Task.Delay(TimeSpan.FromSeconds(DisconnectGraceSeconds), cts.Token);
+                    if (_disposed || _peerConnection == null)
+                    {
+                        return;
+                    }
+
+                    var state = _peerConnection.connectionState;
+                    if (state is RTCPeerConnectionState.disconnected or RTCPeerConnectionState.failed)
+                    {
+                        _logger.LogWarning("⚠️ WebRTC disconnect grace expired ({State}); closing session", state);
+                        OnDisconnected?.Invoke(this, EventArgs.Empty);
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                }
+            }, cts.Token);
+        }
+
+        private void CancelDisconnectGrace()
+        {
+            lock (_connectionRecoveryLock)
+            {
+                _disconnectGraceCts?.Cancel();
+                _disconnectGraceCts?.Dispose();
+                _disconnectGraceCts = null;
+            }
+        }
+
+        private void ScheduleIceRestartRequest()
+        {
+            CancellationTokenSource cts;
+            lock (_connectionRecoveryLock)
+            {
+                _iceRestartGraceCts?.Cancel();
+                _iceRestartGraceCts?.Dispose();
+                _iceRestartGraceCts = new CancellationTokenSource();
+                cts = _iceRestartGraceCts;
+            }
+
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    await Task.Delay(IceRestartGraceMs, cts.Token);
+                    if (_disposed || _peerConnection == null)
+                    {
+                        return;
+                    }
+
+                    var ice = _peerConnection.iceConnectionState;
+                    if (ice is RTCIceConnectionState.disconnected or RTCIceConnectionState.failed)
+                    {
+                        _logger.LogInformation("🔄 ICE still disconnected after grace, requesting ICE restart");
+                        OnIceRestartRequested?.Invoke(this, EventArgs.Empty);
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                }
+            }, cts.Token);
+        }
+
+        private void CancelIceRestartRequest()
+        {
+            lock (_connectionRecoveryLock)
+            {
+                _iceRestartGraceCts?.Cancel();
+                _iceRestartGraceCts?.Dispose();
+                _iceRestartGraceCts = null;
             }
         }
 
@@ -702,7 +886,7 @@ namespace RemotePlay.Services.Streaming.Receiver
             if (_preferredVideoCodec != null && (_preferredVideoCodec.ToLower() == "h265" || _preferredVideoCodec.ToLower() == "hevc"))
             {
                 _logger.LogInformation("🎯 WebRTC video track using preferred codec: H.265/HEVC");
-                return new List<SDPAudioVideoMediaFormat> { hevcFormat,h264Format };
+                return new List<SDPAudioVideoMediaFormat> { hevcFormat, h264Format };
             }
 
             // 未指定时，保持默认顺序：HEVC 优先，H.264 备用
@@ -721,16 +905,39 @@ namespace RemotePlay.Services.Streaming.Receiver
             // 音频编码格式已设置
         }
         
-        public void EnterWaitForIdr()
+        /// <summary>
+        /// 按主机目标码率抬高 RTP pacing 地板（含 20% 突发余量），避免高码率 IDR 把发送环拖垮。
+        /// </summary>
+        public void SetTargetBitrateKbps(int bitrateKbps)
         {
-            // 通常发生在切换接收器或重新连接时
-            _logger.LogInformation("🎬 Entering wait-for-IDR mode, requesting keyframe");
+            if (bitrateKbps <= 0)
+            {
+                return;
+            }
+
+            // 至少 40Mbps 地板；目标码率按 1.2 倍留突发
+            int paced = Math.Max(40_000_000, (int)(bitrateKbps * 1000L * 12 / 10));
+            paced = Math.Min(paced, 150_000_000);
+            _targetPacingBitrateBps = paced;
+            _videoPipeline?.SetPacingBitrateBps(paced);
+            _logger.LogInformation("📶 Video pacing floor set from target {TargetKbps}kbps → {PacingMbps:F0}Mbps",
+                bitrateKbps, paced / 1_000_000.0);
+        }
+
+        public void EnterWaitForIdr() => EnterWaitForIdr(requestKeyframe: true);
+
+        /// <param name="requestKeyframe">
+        /// false：只挡下游 P 帧（上层已发/将发 IDRREQUEST），避免 OnKeyframeRequested 回调递归。
+        /// </param>
+        public void EnterWaitForIdr(bool requestKeyframe)
+        {
+            _logger.LogInformation("🎬 Entering wait-for-IDR mode (requestKeyframe={Request})", requestKeyframe);
             var pipeline = _videoPipeline;
             if (pipeline != null)
             {
-                pipeline.EnterWaitForIdr("receiver-wait-for-idr");
+                pipeline.EnterWaitForIdr("receiver-wait-for-idr", requestKeyframe);
             }
-            else
+            else if (requestKeyframe)
             {
                 OnKeyframeRequested?.Invoke(this, EventArgs.Empty);
             }
@@ -748,7 +955,14 @@ namespace RemotePlay.Services.Streaming.Receiver
                     {
                         _logger.LogInformation("📹 Video codec from stream info: {Old} -> {New}", _detectedVideoFormat, detectedCodec);
                         _detectedVideoFormat = detectedCodec;
-                        _videoPipeline?.SetCodec(detectedCodec);
+                        SyncVideoSendFormat("stream-info");
+                        // 编码切换后必须等新的 IDR，否则浏览器解码器会一直黑屏
+                        _videoPipeline?.EnterWaitForIdr("codec-switch");
+                    }
+                    else if (detectedCodec != null)
+                    {
+                        // 即使名称未变，也确保 PT/分包与码流一致（防止提前按默认 h264 初始化）
+                        SyncVideoSendFormat("stream-info-confirm");
                     }
                 }
                 
@@ -877,6 +1091,9 @@ namespace RemotePlay.Services.Streaming.Receiver
         {
             if (_disposed) return;
             _disposed = true;
+
+            CancelDisconnectGrace();
+            CancelIceRestartRequest();
             
             _logger.LogInformation("🛑 WebRTCReceiver disposing - video packets: {Video}, audio packets: {Audio}", 
                 _videoPacketCount, _audioPacketCount);
