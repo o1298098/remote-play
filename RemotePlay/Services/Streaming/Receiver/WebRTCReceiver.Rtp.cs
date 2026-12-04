@@ -17,7 +17,8 @@ namespace RemotePlay.Services.Streaming.Receiver
     {
         private readonly record struct AudioRtpPacket(byte[] Payload, uint Timestamp, ushort SeqNum, int PayloadType);
 
-        private const int AUDIO_SEND_QUEUE_CAPACITY = 10;
+        // 尽量浅：每帧约 10ms，容量 2 ≈ 最多积 20ms
+        private const int AUDIO_SEND_QUEUE_CAPACITY = 2;
         private Channel<AudioRtpPacket>? _audioSendChannel;
         private CancellationTokenSource? _audioSendCts;
         private Task? _audioSendTask;
@@ -92,14 +93,33 @@ namespace RemotePlay.Services.Streaming.Receiver
         /// </summary>
         private void SendAudioRTPRaw(byte[] rtpBytes, byte[] originalData, int payloadType = 111)
         {
-            if (_peerConnection == null || rtpBytes.Length < 12 || _audioSendChannel == null)
+            if (_peerConnection == null || rtpBytes.Length < 12)
             {
                 return;
             }
 
             ushort seqNum = BinaryPrimitives.ReadUInt16BigEndian(rtpBytes.AsSpan(2, 2));
             uint timestamp = BinaryPrimitives.ReadUInt32BigEndian(rtpBytes.AsSpan(4, 4));
-            _audioSendChannel.Writer.TryWrite(new AudioRtpPacket(originalData, timestamp, seqNum, payloadType));
+
+            // 队列空时直发，少一跳调度延迟；忙碌时再入浅队列保序
+            var channel = _audioSendChannel;
+            if (channel != null && channel.Reader.Count == 0)
+            {
+                try
+                {
+                    _peerConnection.SendRtpRaw(SDPMediaTypesEnum.audio, originalData, timestamp, 0, payloadType, seqNum);
+                    return;
+                }
+                catch (Exception ex)
+                {
+                    if (Interlocked.Increment(ref _audioSendFailureCount) % 100 == 1)
+                    {
+                        _logger.LogWarning(ex, "⚠️ Audio RTP direct send failed ({Count} failures total)", _audioSendFailureCount);
+                    }
+                }
+            }
+
+            channel?.Writer.TryWrite(new AudioRtpPacket(originalData, timestamp, seqNum, payloadType));
         }
 
         private void SendAudioPCMToWebRTC(byte[] pcmData, int samplesDecoded)

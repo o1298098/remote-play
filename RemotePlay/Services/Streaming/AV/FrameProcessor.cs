@@ -29,6 +29,7 @@ namespace RemotePlay.Services.Streaming.AV
         
         // Packet stats for congestion control (类似chiaki的packet_stats)
         private Congestion.PacketStats? _packetStats;
+        private FlushResult _lastFlushResult = FlushResult.Failed;
 
         private const int UNIT_SLOTS_MAX = 512;
         private const int VIDEO_BUFFER_PADDING_SIZE = 64;
@@ -78,9 +79,8 @@ namespace RemotePlay.Services.Streaming.AV
 
                 _flushed = false;
                 _unitsSourceExpected = packet.UnitsTotal - packet.UnitsFec;
-                _unitsFecExpected = packet.UnitsFec;
-                if (_unitsFecExpected < 1)
-                    _unitsFecExpected = 1;
+                // UnitsFec=0 表示主机未发 FEC；不要虚构 FEC unit，否则会污染丢包统计
+                _unitsFecExpected = Math.Max(0, packet.UnitsFec);
 
                 _bufSizePerUnit = packet.Data.Length;
                 
@@ -210,6 +210,7 @@ namespace RemotePlay.Services.Streaming.AV
             {
                 if (_unitsSourceExpected == 0 || _flushed)
                 {
+                    _lastFlushResult = FlushResult.Failed;
                     return FlushResult.Failed;
                 }
 
@@ -255,6 +256,7 @@ namespace RemotePlay.Services.Streaming.AV
 
                 if (totalSize == 0)
                 {
+                    _lastFlushResult = FlushResult.Failed;
                     return FlushResult.Failed;
                 }
 
@@ -269,6 +271,7 @@ namespace RemotePlay.Services.Streaming.AV
                 frameSize = totalSize;
                 _streamStats.RecordFrame((ulong)totalSize);
                 _flushed = true;
+                _lastFlushResult = result;
 
                 return result;
             }
@@ -300,15 +303,15 @@ namespace RemotePlay.Services.Streaming.AV
                 return false;
             }
 
-            // 使用 FecRecovery 进行恢复
-            var packets = new List<byte[]>();
+            // FEC 在固定 unit 长度上运算；从 frameBuf 取满 _bufSizePerUnit（含尾部 padding 零）
+            var packets = new List<byte[]>(_unitSlotsSize);
             for (int i = 0; i < _unitSlotsSize; i++)
             {
                 if (_unitSlots[i].DataSize > 0)
                 {
                     int offset = i * _bufStridePerUnit;
-                    byte[] data = new byte[_unitSlots[i].DataSize];
-                    Array.Copy(_frameBuf, offset, data, 0, data.Length);
+                    byte[] data = new byte[_bufSizePerUnit];
+                    Array.Copy(_frameBuf, offset, data, 0, _bufSizePerUnit);
                     packets.Add(data);
                 }
                 else
@@ -317,27 +320,52 @@ namespace RemotePlay.Services.Streaming.AV
                 }
             }
 
-            // 如果 logger 为 null，使用 NullLogger
             ILogger logger = _logger ?? Microsoft.Extensions.Logging.Abstractions.NullLogger<FrameProcessor>.Instance;
-            bool recovered = FecRecovery.TryRecover(packets, erasures, _unitsSourceExpected, _unitsFecExpected, logger);
+            bool recovered = FecRecovery.TryRecover(
+                packets, erasures, _unitsSourceExpected, _unitsFecExpected, logger, _bufSizePerUnit);
             
             if (recovered)
             {
                 _logger?.LogInformation("FEC successful");
 
-                // 恢复 unit sizes
-                for (int i = 0; i < _unitsSourceExpected; i++)
+                // 将恢复分片写回 _frameBuf，再按 padding 字段恢复 DataSize
+                for (int i = 0; i < _unitsSourceExpected + _unitsFecExpected && i < packets.Count; i++)
                 {
-                    FrameUnit slot = _unitSlots[i];
-                    int offset = i * _bufStridePerUnit;
-                    ushort padding = (ushort)((_frameBuf[offset] << 8) | _frameBuf[offset + 1]);
-                    if (padding >= _bufSizePerUnit)
+                    var restored = packets[i];
+                    if (restored == null || restored.Length == 0)
                     {
-                        _logger?.LogError("Padding in unit ({Padding}) is larger or equals to the whole unit size ({Size})",
-                            padding, _bufSizePerUnit);
                         continue;
                     }
-                    slot.DataSize = _bufSizePerUnit - padding;
+
+                    bool wasMissing = _unitSlots[i].DataSize == 0;
+                    int offset = i * _bufStridePerUnit;
+                    int copyLen = Math.Min(restored.Length, _bufSizePerUnit);
+                    Array.Clear(_frameBuf, offset, _bufStridePerUnit);
+                    Array.Copy(restored, 0, _frameBuf, offset, copyLen);
+
+                    if (i < _unitsSourceExpected)
+                    {
+                        FrameUnit slot = _unitSlots[i];
+                        ushort padding = (ushort)((_frameBuf[offset] << 8) | _frameBuf[offset + 1]);
+                        if (padding >= _bufSizePerUnit)
+                        {
+                            _logger?.LogError(
+                                "Padding in unit ({Padding}) is larger or equals to the whole unit size ({Size})",
+                                padding, _bufSizePerUnit);
+                            continue;
+                        }
+
+                        slot.DataSize = _bufSizePerUnit - padding;
+                        if (wasMissing && slot.DataSize > 0)
+                        {
+                            _unitsSourceReceived++;
+                        }
+                    }
+                    else if (wasMissing)
+                    {
+                        _unitSlots[i].DataSize = _bufSizePerUnit;
+                        _unitsFecReceived++;
+                    }
                 }
             }
             else
@@ -380,23 +408,23 @@ namespace RemotePlay.Services.Streaming.AV
                 {
                     ulong received = (ulong)(_unitsSourceReceived + _unitsFecReceived);
                     ulong expected = (ulong)(_unitsSourceExpected + _unitsFecExpected);
-                    ulong lost = expected > received ? expected - received : 0;
+                    // 按「恢复后有效丢包」上报：源包收齐或 FEC 已恢复的帧，不要把未用到的 FEC 缺口
+                    // 当成网络丢包——否则局域网也会稳定报 3%+，PS5 ABR 一直压码率。
+                    ulong rawLost = expected > received ? expected - received : 0;
+                    bool frameOk = _lastFlushResult is FlushResult.Success or FlushResult.FecSuccess;
+                    ulong lost = frameOk ? 0UL : rawLost;
                     
-                    // 记录详细的统计信息（用于调试固定丢失率问题）
                     if (expected > 0)
                     {
-                        double lossRate = expected > 0 ? (double)lost / expected : 0;
                         _logger?.LogDebug(
-                            "FrameProcessor stats: source_expected={SourceExpected}, source_received={SourceReceived}, " +
-                            "fec_expected={FecExpected}, fec_received={FecReceived}, " +
-                            "total_expected={TotalExpected}, total_received={TotalReceived}, lost={Lost}, loss_rate={LossRate:P2}",
-                            _unitsSourceExpected, _unitsSourceReceived,
-                            _unitsFecExpected, _unitsFecReceived,
-                            expected, received, lost, lossRate);
+                            "FrameProcessor stats: source={SourceReceived}/{SourceExpected}, fec={FecReceived}/{FecExpected}, " +
+                            "raw_lost={RawLost}, reported_lost={Lost}, flush={Flush}",
+                            _unitsSourceReceived, _unitsSourceExpected,
+                            _unitsFecReceived, _unitsFecExpected,
+                            rawLost, lost, _lastFlushResult);
                     }
                     
-                    // ✅ 推送 Generation 统计（类似 chiaki_packet_stats_push_generation）
-                    _packetStats?.PushGeneration(received, lost);
+                    _packetStats?.PushGeneration(Math.Max(received, expected - lost), lost);
                 }
             }
         }

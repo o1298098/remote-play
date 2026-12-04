@@ -279,6 +279,9 @@ namespace RemotePlay.Services.Streaming.Core
                 _logger.LogInformation("🔄 Using legacy AVHandler architecture");
             }
             
+            // PacketStats 必须在 AVHandler/Pipeline 之前创建，否则 FrameProcessor 永远收不到统计回调
+            _packetStats = new Congestion.PacketStats();
+
             // 初始化 AVHandler（作为备份或主要使用）
             _avHandler = new AV.AVHandler(
                 _loggerFactory.CreateLogger<AV.AVHandler>(),
@@ -310,22 +313,13 @@ namespace RemotePlay.Services.Streaming.Core
                     }, TaskContinuationOptions.OnlyOnFaulted);
                 });
             _avHandler.SetStreamHealthCallback(OnStreamHealthEvent);
-            
-            // ✅ 设置 PacketStats 到 AVHandler 和 VideoReceiver
-            if (_packetStats != null)
-            {
-                _avHandler.SetPacketStats(_packetStats);
-                // VideoReceiver 的 PacketStats 通过 AVHandler 内部设置
-            }
+            _avHandler.SetPacketStats(_packetStats);
             
             // ✅ 初始化 FeedbackSender 服务
             _feedbackSender = new FeedbackSenderService(
                 _loggerFactory.CreateLogger<FeedbackSenderService>(),
                 SendFeedbackPacketAsync  // 发送回调
             );
-            
-            // ✅ 初始化 PacketStats（类似 chiaki 的 ChiakiPacketStats）
-            _packetStats = new Congestion.PacketStats();
             
             // ✅ 初始化 CongestionControl 服务
             _congestionControl = new CongestionControlService(
@@ -511,6 +505,16 @@ namespace RemotePlay.Services.Streaming.Core
 
             var oldReceiver = _receiver;
             _receiver = receiver;
+
+            // WebRTC 发送 pacing 跟主机目标码率走，否则默认 15Mbps 会在 50Mbps 设定下堆积冻结
+            if (receiver is Receiver.WebRTCReceiver webrtcForPacing)
+            {
+                var launch = _session.LaunchOptions ?? StreamLaunchOptionsResolver.Resolve(_session);
+                if (launch.BitrateKbps > 0)
+                {
+                    webrtcForPacing.SetTargetBitrateKbps(launch.BitrateKbps);
+                }
+            }
             
             // ✅ 支持新旧两种架构
             if (_usePipeline)
@@ -547,6 +551,7 @@ namespace RemotePlay.Services.Streaming.Core
                     }
                     _avPipeline.SetRequestKeyframeCallback(RequestKeyframeAsync);
                     _avPipeline.SetHapticsHandler(_hapticsConverter != null ? _hapticsConverter.ProcessPacket : null);
+                    _avPipeline.SetPacketStats(_packetStats);
                     
                     // 启动统计监控
                     StartPipelineStatsMonitoring();
@@ -555,6 +560,7 @@ namespace RemotePlay.Services.Streaming.Core
                 {
                     // 如果 Pipeline 已存在，更新 receiver
                     _avPipeline.SetReceiver(receiver);
+                    _avPipeline.SetPacketStats(_packetStats);
                 }
             }
             else
@@ -563,9 +569,9 @@ namespace RemotePlay.Services.Streaming.Core
             _avHandler?.SetReceiver(receiver);
             }
 
-            // Pipeline 模式下切换接收端不经过 AVHandler.SetReceiver，需要自己把视频头和编码格式交给新接收端，
-            // 否则它不知道实际编码（例如 HEVC），无法识别关键帧
-            if (oldReceiver != null && _usePipeline)
+            // Pipeline / 非 Pipeline 都要把已有 StreamInfo 同步给新接收端（含 WebRTC），
+            // 否则编码检测滞后，会按默认 H264 PT 发包导致黑屏。
+            if (_usePipeline)
             {
                 SyncStreamInfoToReceiver(receiver);
             }
@@ -588,10 +594,7 @@ namespace RemotePlay.Services.Streaming.Core
             {
                 _logger.LogInformation("Receiver added to RPStream: {Type}", receiver.GetType().Name);
                 
-                // 如果已有 StreamInfo，AVHandler.SetReceiver 会自动发送
-                // 但为了兼容性，这里也发送一次（如果 AVHandler 还没有 headers）
-                // 实际上，AVHandler.SetReceiver 已经会检查并发送了
-                if (_cachedVideoHeader != null || _cachedAudioHeader != null)
+                if (!_usePipeline && (_cachedVideoHeader != null || _cachedAudioHeader != null))
                 {
                     // ✅ 对齐：视频 header 需要添加 FFMPEG_PADDING
                     byte[] videoHeader = _cachedVideoHeader ?? Array.Empty<byte>();
@@ -825,6 +828,10 @@ namespace RemotePlay.Services.Streaming.Core
             // BIG 不能分片（socket 设置了 DontFragment），候选分辨率过多会超过 MTU 导致发送失败，
             // 因此从完整列表开始逐个去掉最低档，直到整包不超过 MTU
             var launchOptions = _session.LaunchOptions ?? StreamLaunchOptionsResolver.Resolve(_session);
+            _logger.LogInformation(
+                "🚀 LaunchSpec options: {Width}x{Height}@{Fps} fps, bitrate={BitrateKbps}kbps, codec={Codec}, hdr={Hdr}",
+                launchOptions.Width, launchOptions.Height, launchOptions.Fps,
+                launchOptions.BitrateKbps, launchOptions.VideoCodec, launchOptions.Hdr);
             bool adaptive = launchOptions.AdaptiveResolution &&
                 string.Equals(_session.HostType, "PS5", StringComparison.OrdinalIgnoreCase);
             var ladder = StreamLaunchOptionsResolver.BuildResolutionLadder(launchOptions.Width, launchOptions.Height, adaptive);
@@ -1945,6 +1952,10 @@ namespace RemotePlay.Services.Streaming.Core
         {
             try
             {
+                // 注意：不要在每次 IDRREQUEST 时 EnterWaitForIdr。
+                // 主机丢帧后常靠改参考自愈、不一定马上给 IRAP；若此处挡住所有 P 帧，画面会一直冻到下一次 CRA。
+                // 浏览器已楔死时由客户端 keyframe API 显式 EnterWaitForIdr。
+
                 // ✅ 检查前置条件：必须有 cipher（GMAC 需要）
                 if (_cipher == null)
                 {
@@ -2095,6 +2106,13 @@ namespace RemotePlay.Services.Streaming.Core
             if (_browserLossReportedMax <= 0 || _receiver is not Receiver.WebRTCReceiver webrtcReceiver)
             {
                 return 0;
+            }
+
+            // 优先使用质量控制器（TWCC + ClientStats + RR 聚合）
+            double aggregated = webrtcReceiver.QualityController.GetDownstreamLossRatio();
+            if (aggregated > 0)
+            {
+                return Math.Min(aggregated, _browserLossReportedMax);
             }
 
             var stats = webrtcReceiver.BrowserVideoStats;
@@ -2480,15 +2498,14 @@ namespace RemotePlay.Services.Streaming.Core
                 measuredBitrateMbps = healthSnapshot.MeasuredBitrateMbps;
             }
 
-            // ✅ 记录质量信息（Debug级别，避免日志过多）
-            // 注意：protobuf 生成的字段不是可空类型，使用 HasXxx 检查是否设置，直接使用字段值（有默认值）
-            _logger.LogDebug(
-                "📊 Connection Quality: target_bitrate={TargetBitrate} kbps, " +
-                "upstream_bitrate={UpstreamBitrate} kbps, upstream_loss={UpstreamLoss:P2}, " +
-                "disable_upstream_audio={DisableAudio}, rtt={Rtt:F2} ms, loss={Loss}, " +
-                "measured_bitrate={MeasuredBitrate:F2} Mbps",
-                quality.HasTargetBitrate ? quality.TargetBitrate : 0u,
-                quality.HasUpstreamBitrate ? quality.UpstreamBitrate : 0u,
+            // PS ConnectionQuality 的 target/upstream_bitrate 是 bps（不是 kbps）
+            double targetMbps = quality.HasTargetBitrate ? quality.TargetBitrate / 1_000_000.0 : 0;
+            double upstreamMbps = quality.HasUpstreamBitrate ? quality.UpstreamBitrate / 1_000_000.0 : 0;
+            _logger.LogInformation(
+                "📊 Connection Quality: target={TargetMbps:F2} Mbps, upstream={UpstreamMbps:F2} Mbps, upstream_loss={UpstreamLoss:P2}, " +
+                "disable_upstream_audio={DisableAudio}, rtt={Rtt:F2} ms, loss={Loss}, measured={MeasuredBitrate:F2} Mbps",
+                targetMbps,
+                upstreamMbps,
                 quality.HasUpstreamLoss ? quality.UpstreamLoss : 0f,
                 quality.HasDisableUpstreamAudio ? quality.DisableUpstreamAudio : false,
                 quality.HasRtt ? quality.Rtt : 0.0,

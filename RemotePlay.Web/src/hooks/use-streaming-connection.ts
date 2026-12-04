@@ -42,11 +42,15 @@ import { isChromiumLike, isSafariLike } from '@/utils/browser'
 import { createRemoteAudioController, type RemoteAudioController } from '@/utils/remote-audio'
 import { waitForMediaStreamFrame } from '@/utils/wait-for-video-frame'
 import { createKeyboardHandler } from '@/utils/keyboard-mapping'
+import { preferVideoCodecForSession } from '@/utils/hevc-capability'
 import { GamepadButton, PS5_BUTTON_MAP, type GamepadInputEvent } from '@/service/gamepad.service'
 import { AXIS_DEADZONE, MAX_HEARTBEAT_INTERVAL_MS, SEND_INTERVAL_MS, TRIGGER_DEADZONE } from './use-streaming-connection/constants'
 import { useStickInputState } from './use-streaming-connection/stick-input-state'
 import { virtualJoystickActiveState } from './use-streaming-connection/virtual-joystick-state'
 import { useMouseRightStick } from './use-streaming-connection/use-mouse-right-stick'
+import type { FrameCountDataPoint, StreamingMonitorStats } from './use-streaming-connection/monitor-stats'
+
+export type { FrameCountDataPoint, StreamingMonitorStats } from './use-streaming-connection/monitor-stats'
 
 type ToastFn = (props: { title?: string; description?: string; variant?: 'default' | 'destructive'; [key: string]: any }) => void
 
@@ -55,13 +59,13 @@ interface ConnectOptions {
   reuseRemotePlaySessionId?: string
 }
 
-// 解码器卡死恢复（常见于 Chrome + macOS H.265）：有入站流量但 framesDecoded 长时间不涨。
-// 回退到 GSSAPI 基线策略：不在前端连环要关键帧/ForceReset（会放大 wait-IDR 冻结），只在确认楔死后重建。
-const WEBRTC_REBUILD_STALL_MS = 6000
+// 解码器卡死恢复：有入站流量但 framesDecoded 长时间不涨。
+// 重建过频会反复 EnterWaitForIdr，反而把偶发卡顿放大成持续冻结。
+const WEBRTC_REBUILD_STALL_MS = 8000
 /** 重建前要求累计收到的字节数，确认码流仍在 */
-const WEBRTC_REBUILD_MIN_BYTES_RECEIVED = 80_000 // ≈0.6Mbps·1s
-/** 重建 WebRTC 冷却 */
-const WEBRTC_REBUILD_COOLDOWN_MS = 30000
+const WEBRTC_REBUILD_MIN_BYTES_RECEIVED = 40_000
+/** 解码楔死重建冷却 */
+const WEBRTC_REBUILD_COOLDOWN_MS = 20000
 /** PS5 唤醒到可发现的最长等待 */
 const DEVICE_READY_TIMEOUT_MS = 90000
 const DEVICE_READY_CHECK_INTERVAL_MS = 1000
@@ -106,32 +110,6 @@ interface UseStreamingConnectionParams {
   onConnectionError?: (reason: string) => void
 }
 
-export interface FrameCountDataPoint {
-  timestamp: number
-  frameCount: number
-}
-
-export interface StreamingMonitorStats {
-  downloadKbps: number | null
-  uploadKbps: number | null
-  videoBitrateKbps: number | null
-  resolution: { width: number; height: number } | null
-  latencyMs: number | null
-  /**
-   * 采样区间内已输出样本的平均 jitter buffer 等待（ms）。
-   * 不是瞬时队列深度；无效采样为 null，不会沿用旧值。
-   */
-  jitterBufferMs: number | null
-  /** inbound-rtp.jitter（ms），RTP 到达抖动 */
-  rtpJitterMs: number | null
-  /** framesDecoded 区间帧率 */
-  fps: number | null
-  /** requestVideoFrameCallback 呈现帧率 */
-  presentFps: number | null
-  streamingDurationMs: number | null
-  frameCountHistory: FrameCountDataPoint[]
-}
-
 export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoRef, toast, onConnectionError }: UseStreamingConnectionParams) {
   const { t } = useTranslation()
   const [isConnected, setIsConnected] = useState(false)
@@ -161,6 +139,21 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
   // ✅ ICE Restart 相关状态
   const iceRestartTimeoutRef = useRef<number | null>(null)
   const iceDisconnectedTimeRef = useRef<number | null>(null)
+  const qualityStatsBaselineRef = useRef<{
+    packetsReceived: number | null
+    packetsLost: number | null
+    nackCount: number | null
+    pliCount: number | null
+    freezeCount: number | null
+    framesDropped: number | null
+  }>({
+    packetsReceived: null,
+    packetsLost: null,
+    nackCount: null,
+    pliCount: null,
+    freezeCount: null,
+    framesDropped: null,
+  })
 
   const {
     getNormalizedState,
@@ -211,6 +204,8 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
     framesDecoded: number | null
     jitterBufferDelay: number | null
     jitterBufferEmittedCount: number | null
+    audioJitterBufferDelay: number | null
+    audioJitterBufferEmittedCount: number | null
     videoSsrc: number | null
   } | null>(null)
   const presentFpsTrackerRef = useRef<PresentFpsTracker | null>(null)
@@ -644,7 +639,15 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
         if (nextTarget == null) {
           return
         }
-        pc.getReceivers().forEach((receiver) => applyReceiverLatencyHints(receiver, nextTarget))
+        // 远程游玩：音频硬压到 ~20ms。Chrome 默认音频 JB 往往远大于视频，会表现为「声音延后」
+        const audioTarget = 20
+        pc.getReceivers().forEach((receiver) => {
+          const kind = receiver.track?.kind
+          applyReceiverLatencyHints(
+            receiver,
+            kind === 'audio' ? audioTarget : nextTarget
+          )
+        })
       } catch (error) {
         console.warn('⚠️ 刷新接收器延迟提示失败:', error)
       }
@@ -704,11 +707,32 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
       let framesDecoded: number | null = null
       let jitterBufferDelay: number | null = null
       let jitterBufferEmittedCount: number | null = null
+      let audioJitterBufferDelay: number | null = null
+      let audioJitterBufferEmittedCount: number | null = null
       let rtpJitterMs: number | null = null
       let videoSsrc: number | null = null
+      let packetsReceived: number | null = null
+      let packetsLost: number | null = null
+      let nackCount: number | null = null
+      let pliCount: number | null = null
+      let freezeCount: number | null = null
+      let framesDropped: number | null = null
+      let codec: string | null = null
+      let selectedCandidateType: string | null = null
+      let selectedCandidateProtocol: string | null = null
+      let selectedLocalCandidateId: string | null = null
+      let selectedRemoteCandidateId: string | null = null
+      const candidateById = new Map<string, { candidateType?: string; protocol?: string }>()
 
       statsReport.forEach((report) => {
         const anyReport = report as any
+
+        if (report.type === 'local-candidate' || report.type === 'remote-candidate') {
+          candidateById.set(report.id, {
+            candidateType: anyReport.candidateType,
+            protocol: anyReport.protocol,
+          })
+        }
 
         if (report.type === 'inbound-rtp' && !report.isRemote) {
           const bytesReceived = typeof anyReport.bytesReceived === 'number' ? anyReport.bytesReceived : 0
@@ -737,6 +761,39 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
             if (typeof anyReport.jitter === 'number') {
               rtpJitterMs = anyReport.jitter * 1000
             }
+            if (typeof anyReport.packetsReceived === 'number') {
+              packetsReceived = anyReport.packetsReceived
+            }
+            if (typeof anyReport.packetsLost === 'number') {
+              packetsLost = anyReport.packetsLost
+            }
+            if (typeof anyReport.nackCount === 'number') {
+              nackCount = anyReport.nackCount
+            }
+            if (typeof anyReport.pliCount === 'number') {
+              pliCount = anyReport.pliCount
+            }
+            if (typeof anyReport.freezeCount === 'number') {
+              freezeCount = anyReport.freezeCount
+            }
+            if (typeof anyReport.framesDropped === 'number') {
+              framesDropped = anyReport.framesDropped
+            }
+          }
+
+          if (anyReport.kind === 'audio') {
+            if (typeof anyReport.jitterBufferDelay === 'number') {
+              audioJitterBufferDelay = anyReport.jitterBufferDelay
+            }
+            if (typeof anyReport.jitterBufferEmittedCount === 'number') {
+              audioJitterBufferEmittedCount = anyReport.jitterBufferEmittedCount
+            }
+          }
+        }
+
+        if (report.type === 'codec' && typeof anyReport.mimeType === 'string') {
+          if ((anyReport.mimeType as string).toLowerCase().includes('video')) {
+            codec = anyReport.mimeType
           }
         }
 
@@ -749,8 +806,20 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
           if (typeof anyReport.currentRoundTripTime === 'number') {
             latencyMs = anyReport.currentRoundTripTime * 1000
           }
+          selectedLocalCandidateId = anyReport.localCandidateId ?? null
+          selectedRemoteCandidateId = anyReport.remoteCandidateId ?? null
         }
       })
+
+      if (selectedRemoteCandidateId && candidateById.has(selectedRemoteCandidateId)) {
+        const remote = candidateById.get(selectedRemoteCandidateId)!
+        selectedCandidateType = remote.candidateType ?? null
+        selectedCandidateProtocol = remote.protocol ?? null
+      } else if (selectedLocalCandidateId && candidateById.has(selectedLocalCandidateId)) {
+        const local = candidateById.get(selectedLocalCandidateId)!
+        selectedCandidateType = local.candidateType ?? null
+        selectedCandidateProtocol = local.protocol ?? null
+      }
 
       let fps: number | null = null
       const now = performance.now()
@@ -803,6 +872,18 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
       )
       const jitterBufferMs = jitterResult.avgMs
 
+      const previousForAudioJitter = previous
+        ? {
+            delay: previous.audioJitterBufferDelay,
+            emitted: previous.audioJitterBufferEmittedCount,
+          }
+        : null
+      const audioJitterResult = computeJitterBufferIntervalAvgMs(
+        { delay: audioJitterBufferDelay, emitted: audioJitterBufferEmittedCount },
+        previousForAudioJitter
+      )
+      const audioJitterBufferMs = audioJitterResult.avgMs
+
       if (!previous) {
         previousStatsRef.current = {
           timestamp: now,
@@ -812,6 +893,8 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
           framesDecoded: framesDecoded ?? null,
           jitterBufferDelay: jitterResult.nextBaseline.delay,
           jitterBufferEmittedCount: jitterResult.nextBaseline.emitted,
+          audioJitterBufferDelay: audioJitterResult.nextBaseline.delay,
+          audioJitterBufferEmittedCount: audioJitterResult.nextBaseline.emitted,
           videoSsrc,
         }
 
@@ -830,8 +913,25 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
           presentFps,
           streamingDurationMs: streamingDurationMs,
           frameCountHistory: [...frameCountHistoryRef.current],
+          packetLossPct: prev?.packetLossPct ?? null,
+          packetsLostDelta: prev?.packetsLostDelta ?? null,
+          nackCountDelta: prev?.nackCountDelta ?? null,
+          pliCountDelta: prev?.pliCountDelta ?? null,
+          freezeCountDelta: prev?.freezeCountDelta ?? null,
+          framesDroppedDelta: prev?.framesDroppedDelta ?? null,
+          selectedCandidateType,
+          selectedCandidateProtocol,
+          codec,
         }))
 
+        qualityStatsBaselineRef.current = {
+          packetsReceived,
+          packetsLost,
+          nackCount,
+          pliCount,
+          freezeCount,
+          framesDropped,
+        }
         return
       }
 
@@ -848,6 +948,32 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
       const uploadKbps = uploadDiff > 0 ? (uploadDiff * 8) / elapsedSeconds / 1000 : 0
       const videoBitrateKbps = videoDiff > 0 ? (videoDiff * 8) / elapsedSeconds / 1000 : 0
 
+      const baseline = qualityStatsBaselineRef.current
+      const delta = (cur: number | null, prev: number | null) =>
+        cur != null && prev != null && cur >= prev ? cur - prev : null
+      const packetsLostDelta = delta(packetsLost, baseline.packetsLost)
+      const packetsReceivedDelta = delta(packetsReceived, baseline.packetsReceived)
+      const packetsTotalDelta =
+        packetsLostDelta != null && packetsReceivedDelta != null
+          ? packetsLostDelta + packetsReceivedDelta
+          : null
+      const packetLossPct =
+        packetsTotalDelta != null && packetsTotalDelta > 0 && packetsLostDelta != null
+          ? (packetsLostDelta / packetsTotalDelta) * 100
+          : null
+      const nackCountDelta = delta(nackCount, baseline.nackCount)
+      const pliCountDelta = delta(pliCount, baseline.pliCount)
+      const freezeCountDelta = delta(freezeCount, baseline.freezeCount)
+      const framesDroppedDelta = delta(framesDropped, baseline.framesDropped)
+      qualityStatsBaselineRef.current = {
+        packetsReceived,
+        packetsLost,
+        nackCount,
+        pliCount,
+        freezeCount,
+        framesDropped,
+      }
+
       previousStatsRef.current = {
         timestamp: now,
         bytesReceived: totalInboundBytes,
@@ -856,6 +982,8 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
         framesDecoded: framesDecoded ?? previous.framesDecoded ?? 0,
         jitterBufferDelay: jitterResult.nextBaseline.delay,
         jitterBufferEmittedCount: jitterResult.nextBaseline.emitted,
+        audioJitterBufferDelay: audioJitterResult.nextBaseline.delay,
+        audioJitterBufferEmittedCount: audioJitterResult.nextBaseline.emitted,
         videoSsrc,
       }
 
@@ -874,9 +1002,20 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
         presentFps,
         streamingDurationMs: streamingDurationMs,
         frameCountHistory: [...frameCountHistoryRef.current],
+        packetLossPct,
+        packetsLostDelta,
+        nackCountDelta,
+        pliCountDelta,
+        freezeCountDelta,
+        framesDroppedDelta,
+        selectedCandidateType,
+        selectedCandidateProtocol,
+        codec,
       }))
 
       catchUpVideoLatency(videoRef.current, jitterBufferMs)
+      // 独立 Audio 元素不会跟视频 A/V 同步；JB 堆高时轻微加速追回，避免玩久了声音越来越晚
+      remoteAudioControllerRef.current?.catchUpLatency(audioJitterBufferMs)
     } catch (error) {
       console.warn('获取 WebRTC 统计信息失败:', error)
     }
@@ -1421,8 +1560,8 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
       remoteAudioControllerRef.current = createRemoteAudioController()
     }
     void remoteAudioControllerRef.current.unlock()
-    // 拉取最新 JB 策略（不阻塞后续；失败则沿用默认/上次缓存）
-    void loadJitterBufferPreference()
+    // 先加载 JB 策略，避免首帧用 browser 默认
+    await loadJitterBufferPreference()
 
     // 重建模式：保留 PS5 会话和旧连接，新连接绑定到串流后再关闭旧连接
     const previousPeerConnection = isRebuild ? peerConnectionRef.current : null
@@ -1494,9 +1633,28 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
         console.warn('⚠️ 提前连接 StreamingHub 失败（可稍后重试）:', error)
       })
 
+      // 编码跟设备前端配置（streamType）；仅在浏览器不支持 HEVC 时回退 H264
+      let configuredStreamType: string | undefined
+      try {
+        const devicesResponse = await playStationService.getMyDevices()
+        const device = devicesResponse.result?.find((d) => d.hostId === hostId)
+        const deviceId = device?.deviceId || device?.userDeviceId
+        if (deviceId) {
+          const settingsResponse = await playStationService.getDeviceSettings(deviceId)
+          configuredStreamType = settingsResponse.data?.settings?.streamType
+            ?? (device as { settings?: { streamType?: string } })?.settings?.streamType
+        } else {
+          configuredStreamType = (device as { settings?: { streamType?: string } })?.settings?.streamType
+        }
+      } catch (settingsError) {
+        console.warn('⚠️ 读取设备编码配置失败，使用后端 LaunchOptions:', settingsError)
+      }
+
+      const preferredVideoCodec = await preferVideoCodecForSession(configuredStreamType)
       const offerResponse = await streamingService.createOffer({
         remotePlaySessionId: sessionId,
         preferLanCandidates: isLikelyLan,
+        ...(preferredVideoCodec ? { preferredVideoCodec } : {}),
       })
       console.log('Offer 响应:', offerResponse)
 
@@ -1699,7 +1857,11 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
           safariLike,
         })
 
-        applyReceiverLatencyHints(event.receiver)
+        // 音轨立刻用 20ms，避免先套上视频 JB 目标再被纠正
+        applyReceiverLatencyHints(
+          event.receiver,
+          event.track.kind === 'audio' ? 20 : undefined
+        )
         reinforceLatencyHints(peerConnection)
 
         // Safari 自动播放策略对独立 <audio> 很严；Safari 走 video 内嵌音频保底有声。
@@ -2270,7 +2432,16 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
               }
             }
           }
-        } else if (state === 'disconnected' || state === 'failed' || state === 'closed') {
+        } else if (state === 'disconnected') {
+          // 短暂断线宽限期：留给 ICE Restart，不立刻宣告失败
+          console.warn('⚠️ WebRTC temporarily disconnected; waiting for ICE recovery')
+          if (!iceDisconnectedTimeRef.current) {
+            iceDisconnectedTimeRef.current = Date.now()
+          }
+        } else if (state === 'failed' || state === 'closed') {
+          if (peerConnectionRef.current !== peerConnection) {
+            return
+          }
           console.warn('⚠️ WebRTC 连接断开或失败:', {
             connectionState: state,
             iceConnectionState: iceState,
@@ -2279,23 +2450,13 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
             timestamp: new Date().toISOString(),
           })
           
-          // 分析断开原因
           let disconnectReason = ''
-          if (iceState === 'failed') {
+          if (iceState === 'failed' || state === 'failed') {
             disconnectReason = t('streaming.connection.errors.iceFailed', 'ICE 连接失败，可能是网络不可达或 TURN 服务器问题')
-            console.error('❌ 断开原因：ICE 连接失败，可能是网络不可达或 TURN 服务器问题')
-          } else if (iceState === 'disconnected') {
-            disconnectReason = t('streaming.connection.errors.iceDisconnected', 'ICE 连接断开，可能是网络波动或 NAT 映射过期')
-            console.warn('⚠️ 断开原因：ICE 连接断开，可能是网络波动或 NAT 映射过期')
-          } else if (state === 'failed') {
-            disconnectReason = t('streaming.connection.errors.webrtcFailed', 'WebRTC 连接失败')
-            console.error('❌ 断开原因：WebRTC 连接失败')
           } else if (state === 'closed') {
             disconnectReason = t('streaming.connection.errors.connectionClosed', '连接已关闭')
-            console.warn('⚠️ 断开原因：连接已关闭')
           }
           
-          // 如果之前已连接，现在断开，则触发错误回调（只触发一次）
           if (isConnectedRef.current && disconnectReason && onConnectionError && !hasTriggeredErrorCallbackRef.current) {
             hasTriggeredErrorCallbackRef.current = true
             onConnectionError(disconnectReason)
@@ -2381,10 +2542,10 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
           await currentPeerConnection.setLocalDescription(answer)
           reinforceLatencyHints(currentPeerConnection)
           
-          // ✅ 发送新的 Answer
+          // ✅ 发送新的 Answer（使用浏览器规范化后的 localDescription）
           await streamingService.sendAnswer({
             sessionId: webrtcSessionIdRef.current,
-            sdp: answer.sdp || '',
+            sdp: currentPeerConnection.localDescription?.sdp || answer.sdp || '',
             type: 'answer',
           })
           
@@ -2547,20 +2708,26 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
       await peerConnection.setLocalDescription(answer)
       reinforceLatencyHints(peerConnection)
 
+      const answerSdp =
+        peerConnection.localDescription?.sdp || answer.sdp || ''
       await streamingService.sendAnswer({
         sessionId: webrtcSessionIdValue,
-        sdp: answer.sdp || '',
+        sdp: answerSdp,
         type: 'answer',
       })
 
       // ✅ Answer 设置后，定期获取后端的 ICE candidate（特别是 TURN relay candidate）
       // 后端的 ICE gathering 可能在 Answer 设置后才完成
       let emptyResponseCount = 0
-      const MAX_EMPTY_RESPONSES = 3 // 连续 3 次空响应后停止
+      const MAX_EMPTY_RESPONSES = 8 // trickle：允许更长的 TURN gathering
       const POLL_INTERVAL_MS = 1000 // 1 秒查询一次
-      const MAX_POLL_DURATION_MS = 8000 // 最多查询 8 秒
+      const MAX_POLL_DURATION_MS = 12000 // 最多查询 12 秒
+      const seenCandidateKeys = new Set<string>()
       
       const checkBackendIceCandidates = async (): Promise<boolean> => {
+        if (peerConnectionRef.current !== peerConnection) {
+          return false
+        }
         // 检查连接状态，如果已连接则无需继续查询
         if (peerConnection.iceConnectionState === 'connected' || peerConnection.iceConnectionState === 'completed') {
           console.log('✅ ICE 连接已建立，停止查询后端 Candidate')
@@ -2602,19 +2769,11 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
               for (const [, candidate] of uniqueCandidates) {
                 try {
                   if (candidate.candidate) {
-                    // 检查 candidate 格式是否完整（应该包含 generation 和 ufrag）
                     const candidateStr = candidate.candidate.trim()
-                    const hasGeneration = candidateStr.includes('generation')
-                    const hasUfrag = candidateStr.includes('ufrag')
-                    
-                    if (!hasGeneration || !hasUfrag) {
-                      console.warn('⚠️ Candidate 格式可能不完整，缺少 generation 或 ufrag:', {
-                        candidate: candidateStr.substring(0, 80) + '...',
-                        hasGeneration,
-                        hasUfrag,
-                      })
-                      // 继续尝试添加，有些浏览器可能可以处理不完整的 candidate
+                    if (seenCandidateKeys.has(candidateStr)) {
+                      continue
                     }
+                    seenCandidateKeys.add(candidateStr)
 
                     const candidateObj: RTCIceCandidateInit = {
                       candidate: candidateStr,
@@ -2975,6 +3134,11 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
 
         const stalledMs = now - watch.decodedAt
         const bytesArrived = Math.max(0, bytes - watch.bytes)
+        // 有流量但无解码：先软恢复要关键帧（HEVC 楔死后浏览器常不发 PLI）
+        if (stalledMs >= 1500 && bytesArrived >= 20_000) {
+          setIsStalling(true)
+          requestKeyframe('decoder-stall-soft')
+        }
         if (stalledMs >= WEBRTC_REBUILD_STALL_MS && bytesArrived >= WEBRTC_REBUILD_MIN_BYTES_RECEIVED) {
           setIsStalling(true)
           rebuildWebRtcRef.current?.(

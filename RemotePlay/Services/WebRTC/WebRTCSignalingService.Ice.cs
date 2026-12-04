@@ -62,6 +62,8 @@ namespace RemotePlay.Services.WebRTC
                 RTCSessionDescriptionInit? newOffer = null;
                 try
                 {
+                    // 先刷新 ICE 凭证，再 createOffer，确保是真正的 ICE Restart
+                    session.PeerConnection.restartIce();
                     newOffer = session.PeerConnection.createOffer();
                 }
                 catch (Exception ex)

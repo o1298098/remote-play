@@ -82,23 +82,24 @@ namespace RemotePlay.Services.Streaming.Pipeline
                 loggerFactory.CreateLogger<VideoPipeline>(),
                 CreateVideoPipelineInput(ingestOutput),
                 loggerFactory,
-                outputCapacity: 512,
+                outputCapacity: 3,
                 enableReorder: true,        
                 reorderWindowSize: 256,
                 // 队首缺包时整条流都会被卡住，超时过长会把每次丢包放大成可见卡顿
                 reorderTimeoutMs: 30);
 
+            // 音频与视频一样用短队列；深队列会让声音整体落后画面（与编码无关）
             _audioPipeline = new AudioPipeline(
                 loggerFactory.CreateLogger<AudioPipeline>(),
                 CreateAudioPipelineInput(ingestOutput),
                 loggerFactory,
-                outputCapacity: 512);
+                outputCapacity: 2);
 
             _outputPipeline = new OutputPipeline(
                 loggerFactory.CreateLogger<OutputPipeline>(),
                 receiver,
-                videoQueueCapacity: 256,
-                audioQueueCapacity: 512);
+                videoQueueCapacity: 3,
+                audioQueueCapacity: 2);
 
             // 启动统一的包路由任务
             _packetRouterTask = Task.Run(RoutePacketsFromIngest, _routerCts.Token);
@@ -402,6 +403,14 @@ namespace RemotePlay.Services.Streaming.Pipeline
         public void SetRequestKeyframeCallback(Func<Task>? callback)
         {
             _videoPipeline.SetRequestKeyframeCallback(callback);
+        }
+
+        /// <summary>
+        /// 接通 PacketStats，供默认 Pipeline 的 FrameProcessor 上报 generation 丢包
+        /// </summary>
+        public void SetPacketStats(Congestion.PacketStats? packetStats)
+        {
+            _videoPipeline.SetPacketStats(packetStats);
         }
 
         /// <summary>

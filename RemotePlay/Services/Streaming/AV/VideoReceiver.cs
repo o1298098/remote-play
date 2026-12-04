@@ -505,6 +505,26 @@ namespace RemotePlay.Services.Streaming.AV
                         }
                     }
                 }
+                else if (IsHevcCodec())
+                {
+                    // HEVC 解析失败时不能盲发：Chrome 吃到坏预测帧会直接楔死到黑屏
+                    if (ContainsHevcIrapNal(frame, frameSize))
+                    {
+                        isIdrFrame = true;
+                    }
+                    else
+                    {
+                        // 帧已收齐只是解析失败：推进 complete 索引，避免下一帧被误判成「丢了 N 帧」
+                        // 并因此给主机报 corrupt / 抬高 CongestionReport 丢包。
+                        _framesLost++;
+                        _frameIndexPrev = _frameIndexCur;
+                        _frameIndexPrevComplete = _frameIndexCur;
+                        _logger?.LogWarning(
+                            "⚠️ Dropping unparsable HEVC frame {Frame} (not IRAP) to protect browser decoder",
+                            _frameIndexCur);
+                        return;
+                    }
+                }
             }
             
             // ✅ 如果收到IDR帧，清除参考链断裂标记并重置参考帧管理器
@@ -563,6 +583,53 @@ namespace RemotePlay.Services.Streaming.AV
 
             if (success)
                 _frameIndexPrevComplete = _frameIndexCur;
+        }
+
+        private bool IsHevcCodec()
+        {
+            var codec = _detectedCodec;
+            return codec is "hevc" or "h265";
+        }
+
+        private static bool ContainsHevcIrapNal(byte[] frame, int length)
+        {
+            int end = Math.Min(frame.Length, Math.Max(0, length));
+            for (int i = 0; i + 4 < end; i++)
+            {
+                if (frame[i] != 0x00 || frame[i + 1] != 0x00)
+                {
+                    continue;
+                }
+
+                int nalStart;
+                if (frame[i + 2] == 0x01)
+                {
+                    nalStart = i + 3;
+                }
+                else if (frame[i + 2] == 0x00 && frame[i + 3] == 0x01)
+                {
+                    nalStart = i + 4;
+                }
+                else
+                {
+                    continue;
+                }
+
+                if (nalStart >= end)
+                {
+                    return false;
+                }
+
+                int type = (frame[nalStart] >> 1) & 0x3F;
+                if (type is >= 16 and <= 21)
+                {
+                    return true;
+                }
+
+                i = nalStart;
+            }
+
+            return false;
         }
 
         private static bool IsSeq16Older(int seq, int cur)

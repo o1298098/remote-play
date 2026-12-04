@@ -143,8 +143,7 @@ builder.Services.AddSignalR(options =>
     options.PayloadSerializerOptions.WriteIndented = false;
 });
 
-// 提高日志级别，便于握手/串流排查
-builder.Logging.SetMinimumLevel(LogLevel.Debug);
+builder.Logging.SetMinimumLevel(LogLevel.Information);
 builder.Logging.AddConsole();
 
 #region Add Database

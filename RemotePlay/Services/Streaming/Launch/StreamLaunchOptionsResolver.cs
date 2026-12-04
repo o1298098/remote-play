@@ -183,11 +183,14 @@ namespace RemotePlay.Services.Streaming.Launch
                 return explicitBitrate;
             }
 
-            if (!string.IsNullOrWhiteSpace(quality) &&
-                QualityBitrates.TryGetValue(quality.Trim(), out var qualityBitrate) &&
-                qualityBitrate > 0)
+            if (!string.IsNullOrWhiteSpace(quality))
             {
-                return qualityBitrate;
+                var qualityKey = quality.Trim().ToLowerInvariant();
+                if (QualityBitrates.TryGetValue(qualityKey, out var qualityBitrate) &&
+                    qualityBitrate > 0)
+                {
+                    return qualityBitrate;
+                }
             }
 
             if (presetBitrate > 0)

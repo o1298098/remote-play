@@ -183,18 +183,22 @@ namespace RemotePlay.Services.Streaming.Receiver
                         var now = DateTime.UtcNow;
                         LogAudioSendSummaryIfDue(now);
                         
-                        // ✅ 如果有 audio track，只在没有真实音频数据时才发送静音包作为 keepalive
+                        // 无真实音频时才补静音。超时必须明显大于主机帧间隔（常见 10ms），
+                        // 否则轻微抖动就会插入静音，和迟到的真包叠在一起 → 声音断续。
                         if (hasAudioTrack)
                         {
-                            // 检查最近是否有真实音频包发送（100ms 内）
-                            var timeSinceLastRealAudio = (now - _lastAudioPacketTime).TotalMilliseconds;
-                            const int REAL_AUDIO_TIMEOUT_MS = 100; // 如果 100ms 内没有真实音频，才发送静音包
-                            
-                            if (timeSinceLastRealAudio >= REAL_AUDIO_TIMEOUT_MS)
+                            var timeSinceLastRealAudio = (now - _lastRealAudioPacketTime).TotalMilliseconds;
+                            int frameMs = _audioFrameSize > 0
+                                ? Math.Max(10, (_audioFrameSize * 1000) / Math.Max(1, _audioSampleRate))
+                                : 10;
+                            // 主机音频持续时不要补静音；插入静音会把后续真包时间轴整体推后
+                            int realAudioTimeoutMs = Math.Max(1000, frameMs * 50);
+                            int silentIntervalMs = Math.Max(frameMs, 10);
+
+                            if (timeSinceLastRealAudio >= realAudioTimeoutMs)
                             {
-                                // 只有在超过一定时间没有真实音频时才发送静音包
                                 var timeSinceLastSilentAudio = (now - lastSilentAudioPacket).TotalMilliseconds;
-                                if (timeSinceLastSilentAudio >= SILENT_AUDIO_INTERVAL_MS)
+                                if (timeSinceLastSilentAudio >= silentIntervalMs - 2)
                                 {
                                     try
                                     {
@@ -271,8 +275,8 @@ namespace RemotePlay.Services.Streaming.Receiver
         }
         
         /// <summary>
-        /// 发送静音音频包（音频流的必需数据，每 20ms 持续发送）
-        /// 这不是 keepalive，而是 audio track 的必需数据流
+        /// 发送静音音频包：帧长必须与主机 Opus（常见 10ms/480 samples）一致，
+        /// 否则 RTP 时间戳步进与真包交错，浏览器会爆音/断续。
         /// </summary>
         private void SendSilentAudioPacket()
         {
@@ -282,11 +286,13 @@ namespace RemotePlay.Services.Streaming.Receiver
                 {
                     return;
                 }
-                
-                // Opus 静音帧（10ms @ 48kHz）
-                var silentOpus = new byte[] { 0xF8, 0xFF, 0xFE };
+
+                int samples = _audioFrameSize > 0 ? _audioFrameSize : 480;
+                // RFC6716 CELT-only @48kHz：config26=10ms(0xD0), config27=20ms(0xD8)
+                byte toc = samples <= 480 ? (byte)0xD0 : (byte)0xD8;
+                var silentOpus = new byte[] { toc, 0xFF, 0xFE };
                 Interlocked.Increment(ref _silentAudioPacketsWindow);
-                SendAudioOpusDirect(silentOpus, 480, isKeepaliveSilence: true);
+                SendAudioOpusDirect(silentOpus, samples, isKeepaliveSilence: true);
             }
             catch (Exception ex)
             {

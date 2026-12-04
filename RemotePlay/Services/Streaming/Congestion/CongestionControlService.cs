@@ -172,10 +172,9 @@ namespace RemotePlay.Services.Streaming
                     ulong total = received + lost;
                     _packetLoss = total > 0 ? (double)lost / total : 0;
                     
-                    // 记录详细的统计信息（用于调试）
-                    if (total > 0)
+                    if (total > 0 && (packetCount % 25 == 0 || _packetLoss >= 0.005))
                     {
-                        _logger.LogDebug(
+                        _logger.LogInformation(
                             "Congestion control stats: received={Received}, lost={Lost}, total={Total}, loss_rate={LossRate:P2}",
                             received, lost, total, _packetLoss);
                     }
@@ -213,12 +212,12 @@ namespace RemotePlay.Services.Streaming
         }
 
         /// <summary>
-        /// 合并下游丢包率并保持总包数不变：combined = 1 - (1 - 主机段丢包率) × (1 - 下游丢包率)
+        /// 合并下游丢包率：combined = 1 - (1 - 主机段丢包率) × (1 - 下游丢包率)。
+        /// 上游窗口无样本时仍合成样本量，确保浏览器丢包能驱动主机 ABR。
         /// </summary>
         private (ulong received, ulong lost) MergeDownstreamLoss(ulong received, ulong lost)
         {
-            ulong total = received + lost;
-            if (total == 0 || _getDownstreamLossFunc == null)
+            if (_getDownstreamLossFunc == null)
             {
                 return (received, lost);
             }
@@ -227,6 +226,26 @@ namespace RemotePlay.Services.Streaming
             if (downstreamLoss <= 0)
             {
                 return (received, lost);
+            }
+
+            ulong total = received + lost;
+            if (total == 0)
+            {
+                // 本窗口没有主机段统计时，用合成样本把浏览器丢包传给 PS
+                const ulong syntheticTotal = 1000;
+                ulong syntheticLost = Math.Min(
+                    syntheticTotal,
+                    (ulong)Math.Round(syntheticTotal * downstreamLoss));
+
+                if (downstreamLoss >= 0.02 && DateTime.UtcNow - _lastDownstreamLossLog > TimeSpan.FromSeconds(5))
+                {
+                    _lastDownstreamLossLog = DateTime.UtcNow;
+                    _logger.LogInformation(
+                        "📉 Browser-side loss {BrowserLoss:P1} reported without host samples: synthetic {Lost}/{Total}",
+                        downstreamLoss, syntheticLost, syntheticTotal);
+                }
+
+                return (syntheticTotal - syntheticLost, syntheticLost);
             }
 
             double hostLoss = (double)lost / total;

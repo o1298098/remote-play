@@ -1,4 +1,5 @@
 using System.Net;
+using System.Text;
 using SIPSorcery.Net;
 
 namespace RemotePlay.Services.WebRTC
@@ -9,8 +10,8 @@ namespace RemotePlay.Services.WebRTC
     public partial class WebRTCSignalingService
     {
         /// <summary>
-        /// 为每个视频编码声明 PLI/FIR 反馈，并移除服务端未实现的反馈类型
-        /// （generic NACK、goog-remb、transport-cc），避免浏览器等待永远不会到来的重传或带宽估计。
+        /// 仅剥离会冲突的 SDP 行；不注入 rtx/fmtp/rtcp-fb，避免与 SIPSorcery localDescription 漂移导致 VideoIncompatible。
+        /// NACK/TWCC 由 MediaStreamTrack / header extension 声明；H264 fmtp 写在 format 构造参数里。
         /// </summary>
         private string OptimizeSdpForLowLatency(string sdp)
         {
@@ -20,75 +21,19 @@ namespace RemotePlay.Services.WebRTC
                     return sdp;
 
                 var lines = sdp.Split(new[] { "\r\n", "\n" }, StringSplitOptions.None);
-
-                var videoCodecByPt = new Dictionary<string, string>(StringComparer.Ordinal);
-                var existingLines = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                var ptsWithFmtp = new HashSet<string>(StringComparer.Ordinal);
-                bool inVideo = false;
+                var optimizedLines = new List<string>(lines.Length);
                 foreach (var raw in lines)
                 {
                     var line = raw.Trim();
-                    existingLines.Add(line);
-                    if (line.StartsWith("m=", StringComparison.Ordinal))
-                    {
-                        inVideo = line.StartsWith("m=video ", StringComparison.Ordinal);
+                    if (IsUnsupportedRtcpFeedback(line))
                         continue;
-                    }
-                    if (!inVideo)
-                        continue;
-
-                    if (line.StartsWith("a=rtpmap:", StringComparison.OrdinalIgnoreCase))
-                    {
-                        var parts = line.Substring("a=rtpmap:".Length).Split(' ', 2);
-                        if (parts.Length == 2)
-                        {
-                            var codec = parts[1].Split('/')[0].ToUpperInvariant();
-                            if (codec is "H264" or "H265" or "HEVC")
-                                videoCodecByPt[parts[0]] = codec;
-                        }
-                    }
-                    else if (line.StartsWith("a=fmtp:", StringComparison.OrdinalIgnoreCase))
-                    {
-                        ptsWithFmtp.Add(line.Substring("a=fmtp:".Length).Split(' ', 2)[0]);
-                    }
-                }
-
-                var optimizedLines = new List<string>(lines.Length + videoCodecByPt.Count * 3);
-                inVideo = false;
-                foreach (var raw in lines)
-                {
-                    var line = raw.Trim();
-                    if (line.StartsWith("m=", StringComparison.Ordinal))
-                        inVideo = line.StartsWith("m=video ", StringComparison.Ordinal);
-
                     if (line.StartsWith("a=x-google-flag:", StringComparison.OrdinalIgnoreCase) ||
-                        line.StartsWith("a=minBufferedPlaybackTime", StringComparison.OrdinalIgnoreCase) ||
-                        IsUnsupportedRtcpFeedback(line))
-                    {
+                        line.StartsWith("a=minBufferedPlaybackTime", StringComparison.OrdinalIgnoreCase))
                         continue;
-                    }
-
                     optimizedLines.Add(raw);
-
-                    if (!inVideo || !line.StartsWith("a=rtpmap:", StringComparison.OrdinalIgnoreCase))
-                        continue;
-
-                    var pt = line.Substring("a=rtpmap:".Length).Split(' ', 2)[0];
-                    if (!videoCodecByPt.TryGetValue(pt, out var videoCodec))
-                        continue;
-
-                    if (videoCodec == "H264" && !ptsWithFmtp.Contains(pt))
-                        optimizedLines.Add($"a=fmtp:{pt} level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f");
-
-                    foreach (var fb in new[] { $"a=rtcp-fb:{pt} nack pli", $"a=rtcp-fb:{pt} ccm fir" })
-                    {
-                        if (!existingLines.Contains(fb))
-                            optimizedLines.Add(fb);
-                    }
                 }
 
                 var result = string.Join("\r\n", optimizedLines);
-
                 if (!result.Contains("v=0") || !result.Contains("m="))
                 {
                     _logger.LogWarning("⚠️ SDP incomplete after optimization, using original SDP");
@@ -114,7 +59,45 @@ namespace RemotePlay.Services.WebRTC
                 return false;
 
             var type = parts[1].ToLowerInvariant();
-            return (type == "nack" && parts.Length == 2) || type == "goog-remb" || type == "transport-cc";
+            // 使用 TWCC，不再声明 goog-remb，避免双 BWE 冲突
+            return type == "goog-remb";
+        }
+
+        /// <summary>
+        /// 将 Answer 中的 HEVC rtpmap 规范为 H265，以匹配本地 Offer（SIPSorcery 按 rtpmap 精确匹配）。
+        /// </summary>
+        private static string NormalizeAnswerVideoCodecNames(string answerSdp)
+        {
+            if (string.IsNullOrWhiteSpace(answerSdp) ||
+                !answerSdp.Contains("HEVC", StringComparison.OrdinalIgnoreCase))
+            {
+                return answerSdp;
+            }
+
+            var lines = answerSdp.Split(new[] { "\r\n", "\n" }, StringSplitOptions.None);
+            bool changed = false;
+            for (int i = 0; i < lines.Length; i++)
+            {
+                var trimmed = lines[i].Trim();
+                if (!trimmed.StartsWith("a=rtpmap:", StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                // a=rtpmap:97 HEVC/90000 → H265/90000
+                var payload = trimmed.Substring("a=rtpmap:".Length);
+                var parts = payload.Split(' ', 2);
+                if (parts.Length < 2)
+                    continue;
+
+                var codecAndClock = parts[1];
+                if (codecAndClock.StartsWith("HEVC/", StringComparison.OrdinalIgnoreCase))
+                {
+                    var rest = codecAndClock.Substring("HEVC".Length); // /90000...
+                    lines[i] = $"a=rtpmap:{parts[0]} H265{rest}";
+                    changed = true;
+                }
+            }
+
+            return changed ? string.Join("\r\n", lines) : answerSdp;
         }
 
         private string ApplyPublicIpToSdp(string sdp, string? publicIp = null)
@@ -376,13 +359,11 @@ namespace RemotePlay.Services.WebRTC
             {
                 try
                 {
-                    // ✅ 重要：后端的 candidate 应该使用后端的 local description (Offer SDP) 的 ufrag
-                    // 因为后端的 candidate 是发送给前端的，应该与后端的 Offer SDP 匹配
                     var localDescription = peerConnection.localDescription;
                     if (localDescription?.sdp != null)
                     {
-                        var sdp = localDescription.sdp.ToString();
-                        var backendUfrag = ExtractIceUfragFromSdp(sdp);
+                        var localSdp = localDescription.sdp.ToString();
+                        var backendUfrag = ExtractIceUfragFromSdp(localSdp);
                         if (!string.IsNullOrWhiteSpace(backendUfrag))
                         {
                             var currentUfragMatch = System.Text.RegularExpressions.Regex.Match(candidateStr, @"ufrag\s+(\w+)", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
@@ -405,24 +386,20 @@ namespace RemotePlay.Services.WebRTC
             string? ufrag = null;
             try
             {
-                // ✅ 重要：后端的 candidate 应该使用后端的 local description (Offer SDP) 的 ufrag
-                // 而不是 remote description (Answer SDP) 的 ufrag
-                // 因为后端的 candidate 是发送给前端的，应该与后端的 Offer SDP 匹配
                 var localDescription = peerConnection.localDescription;
                 if (localDescription?.sdp != null)
                 {
-                    var sdp = localDescription.sdp.ToString();
-                    ufrag = ExtractIceUfragFromSdp(sdp);
+                    var localSdp = localDescription.sdp.ToString();
+                    ufrag = ExtractIceUfragFromSdp(localSdp);
                 }
 
-                // ✅ 如果 local description 没有 ufrag，才尝试从 remote description 获取（作为后备）
                 if (string.IsNullOrWhiteSpace(ufrag))
                 {
                     var remoteDescription = peerConnection.remoteDescription;
                     if (remoteDescription?.sdp != null)
                     {
-                        var sdp = remoteDescription.sdp.ToString();
-                        ufrag = ExtractIceUfragFromSdp(sdp);
+                        var remoteSdp = remoteDescription.sdp.ToString();
+                        ufrag = ExtractIceUfragFromSdp(remoteSdp);
                     }
                 }
 
@@ -484,4 +461,3 @@ namespace RemotePlay.Services.WebRTC
         }
     }
 }
-

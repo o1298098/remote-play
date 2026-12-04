@@ -92,7 +92,21 @@ namespace RemotePlay.Services.Session
             var (aesKey, rpIv) = DeriveSessionKeys(hostType, rpNonce, credentials.ServerKey);
             var cipher = new SessionCipher(hostType, aesKey, rpIv, 0);
 
-            // 4) SESSION: 构造认证头，发起 ctrl 连接，并保留底层 TCP 以进行后续消息交互
+            // 4) SESSION: 先解析最终码率，再写 RP-StartBitrate（与后续 LaunchSpec.bwKbpsSent 一致）
+            var launchPreview = StreamLaunchOptionsResolver.Resolve(new RemoteSession
+            {
+                Resolution = options.Resolution ?? _sessionConfig.DefaultResolution,
+                Fps = options.Fps ?? _sessionConfig.DefaultFps,
+                Quality = options.Quality ?? _sessionConfig.DefaultQuality,
+                Bitrate = options.Bitrate,
+                StreamType = options.StreamType,
+                HostType = hostType
+            });
+            if (launchPreview.BitrateKbps > 0)
+            {
+                options.Bitrate = launchPreview.BitrateKbps.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            }
+
             var ctrlPath = $"/sie/{typeSlug}/rp/sess/ctrl";
             var ctrlRequest = BuildSessionRequest(ctrlPath, hostIp, hostType, cipher, credentials, options);
             var keepAlive = await ConnectHttpKeepAliveAsync(hostIp, RP_PORT, ctrlRequest, cancellationToken);
@@ -129,9 +143,21 @@ namespace RemotePlay.Services.Session
                 StreamType = options.StreamType
             };
             session.LaunchOptions = StreamLaunchOptionsResolver.Resolve(session);
+            // 与 LaunchSpec 对齐：避免 options.Bitrate 为 "0"/空时 RP-StartBitrate 已发出 0，而 BIG 却用了预设码率
+            if (session.LaunchOptions.BitrateKbps > 0)
+            {
+                session.Bitrate = session.LaunchOptions.BitrateKbps.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            }
 
             _sessions[session.Id] = (session, keepAlive.Client, cipher);
-            _logger.LogInformation("Session established: {SessionId}", session.Id);
+            _logger.LogInformation(
+                "Session established: {SessionId}, launch={Width}x{Height}@{Fps} fps, bitrate={BitrateKbps}kbps, codec={Codec}",
+                session.Id,
+                session.LaunchOptions.Width,
+                session.LaunchOptions.Height,
+                session.LaunchOptions.Fps,
+                session.LaunchOptions.BitrateKbps,
+                session.LaunchOptions.VideoCodec);
 
             // 6) 启动读取循环与心跳处理
             _autoStartStreamFlags[session.Id] = options.AutoStartStream;

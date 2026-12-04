@@ -98,7 +98,8 @@ namespace RemotePlay.Hubs
                     return;
                 }
 
-                // 浏览器主动要关键帧时（卡顿/解码停滞）同步停发断链 P 帧，否则 IDR 到之前仍会楔死 Chrome 解码器
+                // 解码已楔死时只需催主机发 IRAP；不要 EnterWaitForIdr 挡 P 帧，
+                // 否则主机若靠改参考自愈、迟迟不给 CRA，画面会一直冻住。
                 await stream.RequestKeyframeAsync();
 
                 _logger.LogDebug("🎯 SignalR keyframe request succeeded: SessionId={SessionId}, StreamingSessionId={StreamingSessionId}, ConnectionId={ConnectionId}",
@@ -115,7 +116,7 @@ namespace RemotePlay.Hubs
         }
         
         /// <summary>
-        /// 浏览器定期回传的视频接收统计，仅用于写日志诊断
+        /// 浏览器定期回传的视频接收统计：写入诊断，并驱动质量控制器 / CongestionReport
         /// </summary>
         public Task ReportClientStats(string sessionId, ClientVideoStats stats)
         {
@@ -127,15 +128,16 @@ namespace RemotePlay.Hubs
             if (!string.IsNullOrWhiteSpace(sessionId))
             {
                 _diagnosticsCapture.RecordClientSample(sessionId, stats);
+
+                var session = _signalingService.GetSession(sessionId);
+                session?.Receiver?.QualityController.UpdateClientStats(stats);
             }
 
-            // 采集开启时减少控制台噪音：数据已入队落库
             if (_diagnosticsCapture.IsEnabled)
             {
                 return Task.CompletedTask;
             }
 
-            // jitterBuffer=区间平均等待；rtpJitter=到达抖动；presentFps=RVFC 呈现帧率
             _logger.LogDebug(
                 "Browser video stats [{Session}]: state={State} packetsRecv={PacketsReceived} packetsLost={PacketsLost} framesRecv={FramesReceived} decoded={FramesDecoded} " +
                 "keyFramesDecoded={KeyFramesDecoded} dropped={FramesDropped} PLI={Pli} FIR={Fir} NACK={Nack} freezes={FreezeCount}x/{FreezeSeconds:F1}s " +
@@ -174,21 +176,11 @@ namespace RemotePlay.Hubs
                     return;
                 }
                 
-                // ✅ 触发 ICE Restart
+                // 单一投递：只写入 pending offer，由 GetIceRestartOffer 拉取（不再额外 push，避免重复协商）
                 var success = await _signalingService.TryIceRestartAsync(sessionId);
                 if (success)
                 {
-                    // ✅ 获取新的 Offer SDP
-                    var newOffer = session.PeerConnection.localDescription?.sdp?.ToString();
-                    if (!string.IsNullOrWhiteSpace(newOffer))
-                    {
-                        await Clients.Caller.SendAsync("IceRestartOffer", newOffer);
-                        _logger.LogInformation("✅ ICE restart offer sent: SessionId={SessionId}", sessionId);
-                    }
-                    else
-                    {
-                        await Clients.Caller.SendAsync("IceRestartFailed", "无法获取新的 Offer");
-                    }
+                    _logger.LogInformation("✅ ICE restart offer ready for pull: SessionId={SessionId}", sessionId);
                 }
                 else
                 {

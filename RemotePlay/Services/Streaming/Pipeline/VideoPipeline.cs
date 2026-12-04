@@ -178,6 +178,14 @@ namespace RemotePlay.Services.Streaming.Pipeline
         }
 
         /// <summary>
+        /// 接通拥塞控制用的 PacketStats（传到 FrameProcessor）
+        /// </summary>
+        public void SetPacketStats(Congestion.PacketStats? packetStats)
+        {
+            _videoReceiver?.SetPacketStats(packetStats);
+        }
+
+        /// <summary>
         /// 获取统计信息
         /// </summary>
         public VideoStats GetStats()
@@ -523,9 +531,9 @@ namespace RemotePlay.Services.Streaming.Pipeline
                         if (h264Type == 5)
                             return true;
 
-                        // H.265: NAL type 19/20 = IDR
+                        // H.265: IRAP（BLA/IDR/CRA = 16..21），PS5 常用 CRA(21) 作随机接入点
                         byte hevcType = (byte)((nalHeader >> 1) & 0x3F);
-                        if (hevcType == 19 || hevcType == 20)
+                        if (hevcType is >= 16 and <= 21)
                             return true;
                     }
                 }

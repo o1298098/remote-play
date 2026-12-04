@@ -258,11 +258,17 @@ namespace RemotePlay.Services.Streaming.Receiver
                 {
                     samplesPerFrame = _audioFrameSize > 0 ? _audioFrameSize : 480;
                 }
-                uint currentTimestamp = _audioTimestamp;
-                _audioTimestamp += (uint)samplesPerFrame;
-                
-                ushort currentSeqNum = (ushort)(_audioSequenceNumber & 0xFFFF);
-                _audioSequenceNumber++;
+
+                // 真包与静音补包可能并发入队，序号/时间戳必须原子分配
+                uint currentTimestamp;
+                ushort currentSeqNum;
+                lock (_opusDecoderLock)
+                {
+                    currentTimestamp = _audioTimestamp;
+                    _audioTimestamp += (uint)samplesPerFrame;
+                    currentSeqNum = (ushort)(_audioSequenceNumber & 0xFFFF);
+                    _audioSequenceNumber++;
+                }
                 
                 var rtpPacket = new RTPPacket(12 + opusFrame.Length);
                 rtpPacket.Header.Version = 2;
@@ -283,9 +289,13 @@ namespace RemotePlay.Services.Streaming.Receiver
                 }
                 
                 SendAudioRTPRaw(rtpBytes, opusFrame, 111);
-                
-                // ✅ 更新最后真实音频包发送时间（用于 keepalive 判断）
-                _lastAudioPacketTime = DateTime.UtcNow;
+
+                var now = DateTime.UtcNow;
+                _lastAnyAudioPacketTime = now;
+                if (!isKeepaliveSilence)
+                {
+                    _lastRealAudioPacketTime = now;
+                }
             }
             catch (Exception ex)
             {
@@ -669,6 +679,12 @@ namespace RemotePlay.Services.Streaming.Receiver
         {
             var span = header.AsSpan();
 
+            // Chiaki / FfmpegMux：bits_per_sample @ offset 1（单字节）
+            if (span.Length > 1 && IsValidBitsPerSample(span[1]))
+            {
+                return span[1];
+            }
+
             if (span.Length >= 8)
             {
                 int be = BinaryPrimitives.ReadUInt16BigEndian(span.Slice(6, 2));
@@ -676,11 +692,6 @@ namespace RemotePlay.Services.Streaming.Receiver
 
                 int le = BinaryPrimitives.ReadUInt16LittleEndian(span.Slice(6, 2));
                 if (IsValidBitsPerSample(le)) return le;
-            }
-
-            if (span.Length > 6 && IsValidBitsPerSample(span[6]))
-            {
-                return span[6];
             }
 
             return 16;
@@ -705,6 +716,16 @@ namespace RemotePlay.Services.Streaming.Receiver
         private static int ParseFrameSize(byte[] header)
         {
             var span = header.AsSpan();
+
+            // Chiaki / FfmpegMux：frame_size @ offset 6，大端 uint32
+            if (span.Length >= 10)
+            {
+                int be32At6 = BinaryPrimitives.ReadInt32BigEndian(span.Slice(6, 4));
+                if (IsValidFrameSize(be32At6)) return be32At6;
+
+                int le32At6 = BinaryPrimitives.ReadInt32LittleEndian(span.Slice(6, 4));
+                if (IsValidFrameSize(le32At6)) return le32At6;
+            }
 
             if (span.Length >= 12)
             {

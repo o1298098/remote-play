@@ -211,6 +211,58 @@ namespace RemotePlay.Services.Streaming.AV.Bitstream
         }
 
         /// <summary>
+        /// 在 Annex-B 中找第一个可解析的 HEVC VCL NAL（TRAIL 0/1 或 IRAP 16..21）。
+        /// </summary>
+        private static bool TryFindHevcVclNal(byte[] data, out int nalOffset, out uint nalUnitType)
+        {
+            nalOffset = -1;
+            nalUnitType = 0;
+            if (data == null || data.Length < 5)
+            {
+                return false;
+            }
+
+            for (int i = 0; i + 4 < data.Length; i++)
+            {
+                if (data[i] != 0x00 || data[i + 1] != 0x00)
+                {
+                    continue;
+                }
+
+                int start;
+                if (data[i + 2] == 0x01)
+                {
+                    start = i + 3;
+                }
+                else if (i + 4 < data.Length && data[i + 2] == 0x00 && data[i + 3] == 0x01)
+                {
+                    start = i + 4;
+                }
+                else
+                {
+                    continue;
+                }
+
+                if (start >= data.Length)
+                {
+                    return false;
+                }
+
+                uint type = (uint)((data[start] >> 1) & 0x3F);
+                if (type is 0 or 1 or (>= 16 and <= 21))
+                {
+                    nalOffset = start;
+                    nalUnitType = type;
+                    return true;
+                }
+
+                i = start;
+            }
+
+            return false;
+        }
+
+        /// <summary>
         /// 解析 slice header，提取 slice_type 和 reference_frame
         /// </summary>
         public bool ParseSlice(byte[] frameData, out BitstreamSlice slice)
@@ -336,31 +388,36 @@ namespace RemotePlay.Services.Streaming.AV.Bitstream
         {
             slice = new BitstreamSlice();
 
-            var vlc = new VlcParser(frameData, 0, frameData.Length, null);
-
-            if (!SkipStartCode(vlc))
+            // 帧前可能带 SEI/AUD/前缀 NAL，必须定位到 VCL（TRAIL/IRAP）再解析
+            if (!TryFindHevcVclNal(frameData, out int vclOffset, out uint nalUnitType))
             {
-                _logger?.LogWarning("parse_slice_h265: No startcode found");
+                _logger?.LogWarning("parse_slice_h265: No VCL NAL found");
                 return false;
             }
 
+            var vlc = new VlcParser(frameData, vclOffset, frameData.Length - vclOffset, null);
+            vlc.FillBits();
             vlc.EatBits(1); // forbidden_zero_bit
-            uint nalUnitType = vlc.GetUimsbf(6);
+            vlc.GetUimsbf(6); // nal_unit_type（已由扫描得到）
             vlc.EatBits(6); // nuh_layer_id
             vlc.EatBits(3); // nuh_temporal_id_plus1
 
-            if (nalUnitType != 1 && nalUnitType != 20)
+            // TRAIL_N/R = 0/1；IRAP（BLA/IDR/CRA）= 16..21。PS5 随机接入点常用 CRA(21)
+            bool isTrail = nalUnitType is 0 or 1;
+            bool isIrap = nalUnitType is >= 16 and <= 21;
+            if (!isTrail && !isIrap)
             {
                 _logger?.LogWarning("parse_slice_h265: Unexpected NAL unit type {NalType}", nalUnitType);
                 return false;
             }
 
-            // ✅ 检测IDR帧：H.265中nalUnitType == 20 表示IDR
-            slice.IsIdr = (nalUnitType == 20);
+            // 对浏览器/参考链恢复来说，CRA/BLA 与 IDR 一样可作为随机接入点
+            slice.IsIdr = isIrap;
 
             var rbsp = new RbspParser(vlc, 0xFFFFFFFF, null);
             uint firstSliceSegmentInPicFlag = rbsp.ReadU(1);
-            if (nalUnitType == 20) // IDR
+            // HEVC: BLA_W_LP(16)..RSV_IRAP_VCL23(23) 都带 no_output_of_prior_pics_flag
+            if (isIrap)
                 rbsp.ReadU(1); // no_output_of_prior_pics_flag
 
             rbsp.ReadUE(); // slice_pic_parameter_set_id
@@ -381,32 +438,38 @@ namespace RemotePlay.Services.Streaming.AV.Bitstream
                     break;
             }
 
-            if (nalUnitType == 1) // non-IDR slice
+            if (isIrap)
             {
-                slice.ReferenceFrame = 0xFF;
-                rbsp.ReadU((int)(_h265Log2MaxPicOrderCntLsbMinus4 + 4)); // slice_pic_order_cnt_lsb
-                if (rbsp.ReadU(1) == 0) // short_term_ref_pic_set_sps_flag
+                // IRAP 自身是随机接入点，不依赖参考链
+                if (slice.SliceType == SliceType.Unknown)
+                    slice.SliceType = SliceType.I;
+                return true;
+            }
+
+            // TRAIL 非 IRAP：解析短期参考集，供缺参考时拦截坏 P 帧
+            slice.ReferenceFrame = 0xFF;
+            rbsp.ReadU((int)(_h265Log2MaxPicOrderCntLsbMinus4 + 4)); // slice_pic_order_cnt_lsb
+            if (rbsp.ReadU(1) == 0) // short_term_ref_pic_set_sps_flag
+            {
+                uint numNegativePics = rbsp.ReadUE();
+                if (numNegativePics > 16)
                 {
-                    uint numNegativePics = rbsp.ReadUE();
-                    if (numNegativePics > 16)
+                    _logger?.LogWarning("parse_slice_h265: Unexpected num_negative_pics {Count}", numNegativePics);
+                    return false;
+                }
+                rbsp.ReadUE(); // num_positive_pics
+                for (uint i = 0; i < numNegativePics; i++)
+                {
+                    rbsp.ReadUE(); // delta_poc_s0_minus1[i]
+                    if (rbsp.ReadU(1) != 0) // used_by_curr_pic_s0_flag[i]
                     {
-                        _logger?.LogWarning("parse_slice_h265: Unexpected num_negative_pics {Count}", numNegativePics);
-                        return false;
-                    }
-                    rbsp.ReadUE(); // num_positive_pics
-                    for (uint i = 0; i < numNegativePics; i++)
-                    {
-                        rbsp.ReadUE(); // delta_poc_s0_minus1[i]
-                        if (rbsp.ReadU(1) != 0) // used_by_curr_pic_s0_flag[i]
-                        {
-                            slice.ReferenceFrame = i;
-                            break;
-                        }
+                        slice.ReferenceFrame = i;
+                        break;
                     }
                 }
-                if (slice.ReferenceFrame == 0xFF)
-                    _logger?.LogDebug("parse_slice_h265: No ref frame found");
             }
+            if (slice.ReferenceFrame == 0xFF)
+                _logger?.LogDebug("parse_slice_h265: No ref frame found");
 
             return true;
         }
