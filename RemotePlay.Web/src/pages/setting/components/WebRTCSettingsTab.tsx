@@ -27,6 +27,7 @@ export default function WebRTCSettingsTab() {
     icePortMax: null,
     turnServers: [],
     forceUseTurn: false,
+    enableCanvasPresent: true,
   })
   const [diagnosticsCapture, setDiagnosticsCapture] = useState<DiagnosticsCaptureStatus | null>(null)
   const [jitterBuffer, setJitterBuffer] = useState<JitterBufferPreference>(DEFAULT_JITTER_BUFFER_PREFERENCE)
@@ -53,6 +54,7 @@ export default function WebRTCSettingsTab() {
           icePortMax: configResponse.data.icePortMax ?? null,
           turnServers: configResponse.data.turnServers || [],
           forceUseTurn: configResponse.data.forceUseTurn ?? false,
+          enableCanvasPresent: configResponse.data.enableCanvasPresent ?? true,
         })
       }
       if (diagnosticsResponse.success && diagnosticsResponse.data) {
@@ -293,6 +295,24 @@ export default function WebRTCSettingsTab() {
               type="checkbox"
               checked={config.forceUseTurn ?? false}
               onChange={(e) => setConfig({ ...config, forceUseTurn: e.target.checked })}
+              className="h-4 w-4 rounded border-gray-300 text-blue-600 focus:ring-blue-500"
+            />
+          </div>
+
+          <div className="flex items-center justify-between pt-4 border-t">
+            <div className="space-y-0.5 pr-4">
+              <Label htmlFor="enableCanvasPresent" className="text-base">
+                {t('devices.settings.webrtc.enableCanvasPresent')}
+              </Label>
+              <p className="text-xs text-gray-500 dark:text-gray-400">
+                {t('devices.settings.webrtc.enableCanvasPresentHint')}
+              </p>
+            </div>
+            <input
+              id="enableCanvasPresent"
+              type="checkbox"
+              checked={config.enableCanvasPresent ?? true}
+              onChange={(e) => setConfig({ ...config, enableCanvasPresent: e.target.checked })}
               className="h-4 w-4 rounded border-gray-300 text-blue-600 focus:ring-blue-500"
             />
           </div>

@@ -23,6 +23,7 @@ export default function Streaming() {
   const deviceName = searchParams.get('deviceName') || 'PlayStation'
 
   const videoRef = useRef<HTMLVideoElement>(null)
+  const canvasRef = useRef<HTMLCanvasElement>(null)
   const containerRef = useRef<HTMLDivElement>(null)
   
   const isLikelyLan = useMemo(() => {
@@ -84,6 +85,7 @@ export default function Streaming() {
     deviceName,
     isLikelyLan,
     videoRef,
+    canvasRef,
     toast,
     onConnectionError: (reason: string) => {
       // 显示断开原因，使用较短的显示时间，避免长时间遮挡
@@ -469,7 +471,13 @@ export default function Streaming() {
             }),
           }}
         >
-          <StreamingVideoPlayer ref={videoRef} isConnected={isConnected} isConnecting={isConnecting} onConnect={connect} />
+          <StreamingVideoPlayer
+            ref={videoRef}
+            canvasRef={canvasRef}
+            isConnected={isConnected}
+            isConnecting={isConnecting}
+            onConnect={connect}
+          />
         </div>
       )}
 

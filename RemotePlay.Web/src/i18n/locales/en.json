@@ -329,6 +329,8 @@
         "icePortMaxHint": "Ending UDP port value for WebRTC (1024-65535, must be even)",
         "forceUseTurn": "Force Use TURN Server",
         "forceUseTurnHint": "When enabled, only TURN relay candidate addresses will be used for testing TURN server configuration. TURN server needs to be configured first.",
+        "enableCanvasPresent": "Enable Canvas low-latency present",
+        "enableCanvasPresentHint": "When enabled, draws video via MediaStreamTrackProcessor to a canvas for lower playout delay; when off, falls back to the video element. Applies to new streaming sessions after save.",
         "diagnosticsCapture": "Streaming diagnostics capture",
         "diagnosticsCaptureHint": "When enabled, client jitter/present FPS and server queue age are written to the database immediately. Use this to diagnose periodic stuttering.",
         "diagnosticsCaptureEnabled": "Diagnostics capture enabled",

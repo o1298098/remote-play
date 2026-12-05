@@ -39,6 +39,12 @@ namespace RemotePlay.Models.Configuration
         /// 设置为 true 时，iceTransportPolicy 将设置为 relay，仅使用 TURN relay 候选地址。
         /// </summary>
         public bool ForceUseTurn { get; set; } = false;
+
+        /// <summary>
+        /// 是否启用客户端 Canvas 低延迟呈现（MediaStreamTrackProcessor）。
+        /// 关闭后回退到 &lt;video&gt; 元素播放。默认开启。
+        /// </summary>
+        public bool EnableCanvasPresent { get; set; } = true;
     }
 
     public class TurnServerConfig

@@ -329,6 +329,8 @@
         "icePortMaxHint": "WebRTC 使用的 UDP 端口结束值（1024-65535，必须为偶数）",
         "forceUseTurn": "强制使用 TURN 服务器",
         "forceUseTurnHint": "启用后，仅使用 TURN relay 候选地址，用于测试 TURN 服务器配置。需要先配置 TURN 服务器。",
+        "enableCanvasPresent": "启用 Canvas 低延迟呈现",
+        "enableCanvasPresentHint": "开启后用 MediaStreamTrackProcessor 将视频画到 canvas，降低播放缓冲延迟；关闭则回退到 video 元素。保存后对新串流会话生效。",
         "diagnosticsCapture": "串流诊断自动采集",
         "diagnosticsCaptureHint": "开启后自动将客户端 jitter/呈现帧率与服务端队列等待写入数据库，切换后立即生效，用于排查周期性卡顿。",
         "diagnosticsCaptureEnabled": "诊断采集已开启",

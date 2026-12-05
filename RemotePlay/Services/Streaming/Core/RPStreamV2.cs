@@ -2501,44 +2501,29 @@ namespace RemotePlay.Services.Streaming.Core
             // PS ConnectionQuality 的 target/upstream_bitrate 是 bps（不是 kbps）
             double targetMbps = quality.HasTargetBitrate ? quality.TargetBitrate / 1_000_000.0 : 0;
             double upstreamMbps = quality.HasUpstreamBitrate ? quality.UpstreamBitrate / 1_000_000.0 : 0;
-            _logger.LogInformation(
-                "📊 Connection Quality: target={TargetMbps:F2} Mbps, upstream={UpstreamMbps:F2} Mbps, upstream_loss={UpstreamLoss:P2}, " +
+            var upstreamLoss = quality.HasUpstreamLoss ? quality.UpstreamLoss : 0f;
+            var rtt = quality.HasRtt ? quality.Rtt : 0.0;
+            var loss = quality.HasLoss ? quality.Loss : 0ul;
+            var disableUpstreamAudio = quality.HasDisableUpstreamAudio && quality.DisableUpstreamAudio;
+
+            // CQ 很频繁，一律 Debug；排查时再开 Debug 日志即可。
+            _logger.LogDebug(
+                "Connection Quality: target={TargetMbps:F2} Mbps, upstream={UpstreamMbps:F2} Mbps, upstream_loss={UpstreamLoss:P2}, " +
                 "disable_upstream_audio={DisableAudio}, rtt={Rtt:F2} ms, loss={Loss}, measured={MeasuredBitrate:F2} Mbps",
                 targetMbps,
                 upstreamMbps,
-                quality.HasUpstreamLoss ? quality.UpstreamLoss : 0f,
-                quality.HasDisableUpstreamAudio ? quality.DisableUpstreamAudio : false,
-                quality.HasRtt ? quality.Rtt : 0.0,
-                quality.HasLoss ? quality.Loss : 0ul,
+                upstreamLoss,
+                disableUpstreamAudio,
+                rtt,
+                loss,
                 measuredBitrateMbps);
 
-            // ✅ 诊断：检查 PS5 的质量评估和条件
-            var upstreamLoss = quality.HasUpstreamLoss ? quality.UpstreamLoss : 0f;
-            var rtt = quality.HasRtt ? quality.Rtt : 0.0;
-            var targetBitrate = quality.HasTargetBitrate ? quality.TargetBitrate : 0u;
-            var upstreamBitrate = quality.HasUpstreamBitrate ? quality.UpstreamBitrate : 0u;
-            
-            // 检查是否有多个 profiles（降档的前提条件）
-            int profileCount = _adaptiveStreamManager?.ProfileCount ?? 0;
-            
-            // ✅ 诊断信息（Debug级别，避免日志过多）
-            if (upstreamLoss > 0.1 || rtt > 100 || (targetBitrate > 0 && upstreamBitrate > 0 && upstreamBitrate < targetBitrate * 0.5))
+            if (upstreamLoss > 0.05 || rtt > 100)
             {
+                int profileCount = _adaptiveStreamManager?.ProfileCount ?? 0;
                 _logger.LogDebug(
-                    "⚠️ Poor network conditions but no downgrade detected. Diagnostics:\n" +
-                    "  - Upstream loss: {Loss:P2}\n" +
-                    "  - RTT: {Rtt:F2} ms\n" +
-                    "  - Target bitrate: {TargetBitrate} kbps\n" +
-                    "  - Actual upstream bitrate: {UpstreamBitrate} kbps\n" +
-                    "  - Profile count: {ProfileCount}\n" +
-                    "  - Total downgrades: {DowngradeCount}\n" +
-                    "  - Total upgrades: {UpgradeCount}\n" +
-                    "Possible causes:\n" +
-                    "  1) Only 1 profile, PS5 cannot downgrade\n" +
-                    "  2) PS5 needs sustained high loss (may take several seconds)\n" +
-                    "  3) PS5 may consider other factors (latency, bandwidth trend, etc.)\n" +
-                    "  4) Loss reported by congestion control may not be high enough (cap removed, real loss is reported)",
-                    upstreamLoss, rtt, targetBitrate, upstreamBitrate, profileCount, _qualityDowngradeCount, _qualityUpgradeCount);
+                    "Poor network conditions (rtt={Rtt:F2} ms, upstream_loss={UpstreamLoss:P2}, profiles={ProfileCount}, downgrades={DowngradeCount}, upgrades={UpgradeCount})",
+                    rtt, upstreamLoss, profileCount, _qualityDowngradeCount, _qualityUpgradeCount);
             }
         }
 

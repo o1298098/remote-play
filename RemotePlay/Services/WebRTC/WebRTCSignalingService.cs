@@ -149,7 +149,7 @@ namespace RemotePlay.Services.WebRTC
                 {
                     _logger.LogWarning(ex, "Failed to create keepalive DataChannel: {SessionId}", sessionId);
                 }
-                
+
                 var receiver = new WebRTCReceiver(
                     sessionId,
                     peerConnection,
@@ -924,6 +924,12 @@ namespace RemotePlay.Services.WebRTC
                             if (forceUseTurnToken != null && forceUseTurnToken.Type == JTokenType.Boolean)
                             {
                                 result.ForceUseTurn = forceUseTurnToken.Value<bool>();
+                            }
+
+                            var enableCanvasPresentToken = jsonObj["enableCanvasPresent"] ?? jsonObj["EnableCanvasPresent"];
+                            if (enableCanvasPresentToken != null && enableCanvasPresentToken.Type == JTokenType.Boolean)
+                            {
+                                result.EnableCanvasPresent = enableCanvasPresentToken.Value<bool>();
                             }
                         }
                     }

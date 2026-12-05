@@ -43,6 +43,11 @@ import { createRemoteAudioController, type RemoteAudioController } from '@/utils
 import { waitForMediaStreamFrame } from '@/utils/wait-for-video-frame'
 import { createKeyboardHandler } from '@/utils/keyboard-mapping'
 import { preferVideoCodecForSession } from '@/utils/hevc-capability'
+import {
+  canUseLowLatencyFramePresenter,
+  startLowLatencyFramePresenter,
+  type LowLatencyFramePresenter,
+} from '@/utils/low-latency-frame-presenter'
 import { GamepadButton, PS5_BUTTON_MAP, type GamepadInputEvent } from '@/service/gamepad.service'
 import { AXIS_DEADZONE, MAX_HEARTBEAT_INTERVAL_MS, SEND_INTERVAL_MS, TRIGGER_DEADZONE } from './use-streaming-connection/constants'
 import { useStickInputState } from './use-streaming-connection/stick-input-state'
@@ -106,11 +111,21 @@ interface UseStreamingConnectionParams {
   deviceName: string
   isLikelyLan: boolean
   videoRef: React.RefObject<HTMLVideoElement>
+  /** 自管低延迟 canvas；有 TrackProcessor 时启用 */
+  canvasRef?: React.RefObject<HTMLCanvasElement | null>
   toast: ToastFn
   onConnectionError?: (reason: string) => void
 }
 
-export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoRef, toast, onConnectionError }: UseStreamingConnectionParams) {
+export function useStreamingConnection({
+  hostId,
+  deviceName,
+  isLikelyLan,
+  videoRef,
+  canvasRef,
+  toast,
+  onConnectionError,
+}: UseStreamingConnectionParams) {
   const { t } = useTranslation()
   const [isConnected, setIsConnected] = useState(false)
   const [isConnecting, setIsConnecting] = useState(false)
@@ -123,6 +138,9 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
 
   const peerConnectionRef = useRef<RTCPeerConnection | null>(null)
   const videoOptimizeCleanupRef = useRef<(() => void) | null>(null)
+  const lowLatencyPresenterRef = useRef<LowLatencyFramePresenter | null>(null)
+  /** WebRTC 设置：是否启用 Canvas 低延迟呈现，默认 true */
+  const enableCanvasPresentRef = useRef(true)
   const remoteAudioControllerRef = useRef<RemoteAudioController | null>(null)
   const videoOnlyStreamRef = useRef<MediaStream | null>(null)
   const audioOnlyStreamRef = useRef<MediaStream | null>(null)
@@ -599,6 +617,10 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
   )
 
   const resolveConfiguredTargetMs = useCallback((): number | null => {
+    // 自管 canvas 始终请求 0 延迟，避免 adaptive 把 target 抬回去
+    if (lowLatencyPresenterRef.current?.active) {
+      return 0
+    }
     const pref = jitterBufferPreferenceRef.current
     if (isBrowserManagedJitterBuffer(pref)) {
       return null
@@ -611,7 +633,13 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
 
   const applyReceiverLatencyHints = useCallback((receiver: RTCRtpReceiver, targetMs?: number | null) => {
     const anyReceiver = receiver as any
-    const preferredTargetMs = targetMs === undefined ? resolveConfiguredTargetMs() : targetMs
+    // 自管呈现开启时强制 0
+    const forceZero = !!lowLatencyPresenterRef.current?.active
+    const preferredTargetMs = forceZero
+      ? 0
+      : targetMs === undefined
+        ? resolveConfiguredTargetMs()
+        : targetMs
     if (preferredTargetMs == null) {
       return
     }
@@ -824,7 +852,10 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
       let fps: number | null = null
       const now = performance.now()
       const previous = previousStatsRef.current
-      const presentFps = presentFpsTrackerRef.current?.getFps() ?? null
+      const presentFps =
+        lowLatencyPresenterRef.current?.getPresentFps() ??
+        presentFpsTrackerRef.current?.getFps() ??
+        null
 
       if (framesDecoded !== null && previous !== null && previous.framesDecoded !== null) {
         const elapsedSeconds = (now - previous.timestamp) / 1000
@@ -1486,8 +1517,13 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
     streamingStartTimeRef.current = null
     setConnectionStats(null)
 
+    lowLatencyPresenterRef.current?.stop()
+    lowLatencyPresenterRef.current = null
+
     if (videoRef.current) {
       videoRef.current.srcObject = null
+      videoRef.current.style.opacity = '0'
+      videoRef.current.style.pointerEvents = 'none'
     }
 
     const currentWebrtcSessionId = webrtcSessionId
@@ -1633,7 +1669,7 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
         console.warn('⚠️ 提前连接 StreamingHub 失败（可稍后重试）:', error)
       })
 
-      // 编码跟设备前端配置（streamType）；仅在浏览器不支持 HEVC 时回退 H264
+      // 视频走 WebRTC RTP（浏览器硬解）；编码跟设备 streamType
       let configuredStreamType: string | undefined
       try {
         const devicesResponse = await playStationService.getMyDevices()
@@ -1651,6 +1687,10 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
       }
 
       const preferredVideoCodec = await preferVideoCodecForSession(configuredStreamType)
+      console.log('✅ 视频路径: RTP + canvas', {
+        preferredVideoCodec,
+      })
+
       const offerResponse = await streamingService.createOffer({
         remotePlaySessionId: sessionId,
         preferLanCandidates: isLikelyLan,
@@ -1679,11 +1719,15 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
         { urls: 'stun:stun.l.google.com:19302' },
       ]
 
-      // 获取用户配置的 TURN 服务器
+      // 获取用户配置的 TURN 服务器 / Canvas 呈现开关
       let turnServers: RTCIceServer[] = []
       let forceUseTurn = false
+      enableCanvasPresentRef.current = true
       try {
-        const turnConfigResponse = await streamingService.getTurnConfig()
+        const [turnConfigResponse, webrtcConfigResponse] = await Promise.all([
+          streamingService.getTurnConfig(),
+          streamingService.getWebRTCConfig(),
+        ])
         if (turnConfigResponse.success && turnConfigResponse.data) {
           const turnConfig = turnConfigResponse.data
           
@@ -1729,8 +1773,13 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
             console.log('ℹ️ 未启用强制使用 TURN，将使用所有候选地址类型 (forceUseTurn:', turnConfig.forceUseTurn, ')')
           }
         }
+
+        if (webrtcConfigResponse.success && webrtcConfigResponse.data) {
+          enableCanvasPresentRef.current = webrtcConfigResponse.data.enableCanvasPresent ?? true
+          console.log('🎨 Canvas 低延迟呈现:', enableCanvasPresentRef.current ? '启用' : '关闭')
+        }
       } catch (error) {
-        console.warn('⚠️ 获取 TURN 配置失败，使用默认配置:', error)
+        console.warn('⚠️ 获取 TURN / WebRTC 配置失败，使用默认配置:', error)
       }
 
       // 合并 STUN 和 TURN 服务器配置
@@ -1761,8 +1810,7 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
         iceTransportPolicy,
       })
       
-      // ✅ 监听 DataChannel 事件（用于 keepalive ping/pong）
-      // 注意：DataChannel 由后端在 createOffer 前创建，前端需要监听并响应 ping
+      // DataChannel：keepalive ping/pong
       peerConnection.ondatachannel = (event) => {
         const channel = event.channel
         console.log('📡 收到 DataChannel:', {
@@ -1770,50 +1818,37 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
           id: channel.id,
           readyState: channel.readyState,
         })
-        
-        // ✅ 如果是 keepalive DataChannel，实现 ping/pong 机制
+
         if (channel.label === 'keepalive') {
           channel.onopen = () => {
             console.log('✅ Keepalive DataChannel 已打开，准备接收 PING 并发送 PONG')
           }
-          
+
           channel.onclose = () => {
             console.warn('⚠️ Keepalive DataChannel 已关闭')
           }
-          
+
           channel.onerror = (error) => {
             console.warn('⚠️ Keepalive DataChannel 错误:', error)
           }
-          
-          // ✅ 接收后端的 PING (0x01)，发送 PONG (0x02) 响应
-          channel.onmessage = (event) => {
+
+          channel.onmessage = (msgEvent) => {
             try {
-              if (event.data instanceof ArrayBuffer) {
-                const buffer = new Uint8Array(event.data)
-                if (buffer.length > 0) {
-                  const messageType = buffer[0]
-                  if (messageType === 0x01) {
-                    // 收到 PING，发送 PONG 响应
-                    console.debug('📥 收到后端 PING，发送 PONG 响应')
-                    try {
-                      channel.send(new Uint8Array([0x02]).buffer)
-                    } catch (error) {
-                      console.warn('⚠️ 发送 PONG 失败:', error)
-                    }
-                  } else {
-                    console.debug('📥 收到未知 DataChannel 消息类型:', `0x${messageType.toString(16).padStart(2, '0')}`)
+              if (msgEvent.data instanceof ArrayBuffer) {
+                const buffer = new Uint8Array(msgEvent.data)
+                if (buffer.length > 0 && buffer[0] === 0x01) {
+                  try {
+                    channel.send(new Uint8Array([0x02]).buffer)
+                  } catch (error) {
+                    console.warn('⚠️ 发送 PONG 失败:', error)
                   }
                 }
-              } else if (typeof event.data === 'string') {
-                // 处理字符串消息（虽然不应该发生）
-                console.debug('📥 收到 DataChannel 字符串消息:', event.data)
-              } else {
-                console.debug('📥 收到未知类型的 DataChannel 消息')
               }
             } catch (error) {
-              console.warn('⚠️ 处理 DataChannel 消息时出错:', error)
+              console.warn('⚠️ 处理 keepalive DataChannel 消息时出错:', error)
             }
           }
+          return
         }
       }
 
@@ -1897,7 +1932,6 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
           }
 
           if (seamlessRebuildRef.current && videoRef.current?.srcObject) {
-            // 重建：旧画面继续显示，等新流首帧就绪再切，避免黑屏一闪
             const swapPromise = waitForMediaStreamFrame(freshVideoStream, { timeoutMs: 4500 }).then((ok) => {
               applyFreshVideoStream()
               seamlessRebuildRef.current = false
@@ -2013,7 +2047,6 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
           video.style.background = '#000000'
           video.style.display = 'block'
           video.style.visibility = 'visible'
-          video.style.opacity = '1'
 
           // 非 Safari：视频静音，声音走独立 Audio。Safari：video 出声。
           const shouldMuteVideo = !useInlineAudioOnVideo
@@ -2021,16 +2054,6 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
           video.volume = shouldMuteVideo ? 0 : 1
           video.autoplay = true
           video.playsInline = true
-
-          console.log('🎥 视频播放属性设置:', {
-            muted: video.muted,
-            autoplay: video.autoplay,
-            playsInline: video.playsInline,
-            paused: video.paused,
-            readyState: video.readyState,
-            safariLike,
-            useInlineAudioOnVideo,
-          })
 
           const handleLoadedMetadata = () => {
             console.log('✅ 视频元数据已加载，开始播放')
@@ -2048,7 +2071,6 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
               })
               .catch((error) => {
                 console.error('❌ 视频播放失败:', error)
-                console.log('⚠️ 播放失败，将在 canplay 事件时重试')
               })
             video.removeEventListener('loadedmetadata', handleLoadedMetadata)
           }
@@ -2059,31 +2081,96 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
             handleLoadedMetadata()
           }
 
-          console.log('🎥 视频流已设置，等待元数据加载后播放')
-
           if (event.track.kind === 'video' && receivedTracks.video) {
             if (videoOptimizeCleanupRef.current) {
               videoOptimizeCleanupRef.current()
+              videoOptimizeCleanupRef.current = null
             }
+            lowLatencyPresenterRef.current?.stop()
+            lowLatencyPresenterRef.current = null
             presentFpsTrackerRef.current?.stop()
-            presentFpsTrackerRef.current = createPresentFpsTracker(video)
-            // 新视频轨：清空 jitter buffer 采样基线，避免跨轨假延迟
+            presentFpsTrackerRef.current = null
             previousStatsRef.current = null
-            // 保守档：关闭 Safari playbackRate 追帧（present≈30 时加速只会加重卡顿）
-            videoOptimizeCleanupRef.current = optimizeVideoForLowLatency(video, {
-              enablePlaybackRateCatchUp: false,
-              muteVideo: !useInlineAudioOnVideo,
-            })
-            if (useInlineAudioOnVideo) {
-              video.muted = false
-              video.volume = 1
+
+            const canvas = canvasRef?.current ?? null
+            const videoTrack = event.track
+            const tryCanvasPresent =
+              enableCanvasPresentRef.current &&
+              !!canvas &&
+              canUseLowLatencyFramePresenter() &&
+              videoTrack.readyState === 'live'
+
+            const enableVideoElementFallback = () => {
+              video.style.opacity = '1'
+              video.style.pointerEvents = 'auto'
+              video.style.zIndex = '1'
+              if (mediaStream && video.srcObject !== mediaStream) {
+                video.srcObject = mediaStream
+              }
+              presentFpsTrackerRef.current?.stop()
+              presentFpsTrackerRef.current = createPresentFpsTracker(video)
+              if (videoOptimizeCleanupRef.current) {
+                videoOptimizeCleanupRef.current()
+              }
+              videoOptimizeCleanupRef.current = optimizeVideoForLowLatency(video, {
+                enablePlaybackRateCatchUp: true,
+                muteVideo: !useInlineAudioOnVideo,
+              })
+              if (useInlineAudioOnVideo) {
+                video.muted = false
+                video.volume = 1
+              }
+              video.playbackRate = 1.0
+              video.defaultPlaybackRate = 1.0
+              console.log('✅ 视频轨道已连接（video 回退路径）', {
+                safariLike,
+                useInlineAudioOnVideo,
+                hasCanvas: !!canvas,
+                canProcessor: canUseLowLatencyFramePresenter(),
+              })
             }
 
-            video.playbackRate = 1.0
-            video.defaultPlaybackRate = 1.0
-            // 不再强制 latencyHint=interactive；交给浏览器默认，避免过度低延迟路径
+            if (tryCanvasPresent && canvas) {
+              void (async () => {
+                try {
+                  const presenter = await startLowLatencyFramePresenter({
+                    track: videoTrack,
+                    canvas,
+                    maxQueue: 1,
+                  })
+                  if (!presenter.active) {
+                    enableVideoElementFallback()
+                    return
+                  }
 
-            console.log('✅ 视频轨道已连接（保守延迟策略）', { safariLike, useInlineAudioOnVideo })
+                  lowLatencyPresenterRef.current = presenter
+                  video.style.opacity = '0'
+                  video.style.pointerEvents = 'none'
+                  if (useInlineAudioOnVideo && audioTracks.length > 0) {
+                    const audioOnly = new MediaStream(audioTracks)
+                    if (video.srcObject !== audioOnly) {
+                      video.srcObject = audioOnly
+                    }
+                  } else if (video.srcObject) {
+                    video.srcObject = null
+                  }
+                  videoOptimizeCleanupRef.current = optimizeVideoForLowLatency(video, {
+                    enablePlaybackRateCatchUp: false,
+                    muteVideo: !useInlineAudioOnVideo,
+                  })
+                  reinforceLatencyHints(peerConnection, 0)
+                  console.log('✅ 视频轨道已连接（自管 canvas / Worker Processor）', {
+                    safariLike,
+                    useInlineAudioOnVideo,
+                  })
+                } catch (error) {
+                  console.warn('自管 canvas 启动失败，回退 video:', error)
+                  enableVideoElementFallback()
+                }
+              })()
+            } else {
+              enableVideoElementFallback()
+            }
           }
 
           if (event.track.kind === 'audio' && receivedTracks.audio) {
@@ -3207,7 +3294,7 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
 
       const now = Date.now()
       // 页面在后台时浏览器可能不渲染画面，不能据此判断卡顿或解码器卡死
-      if (!video.srcObject || document.visibilityState !== 'visible') {
+      if (document.visibilityState !== 'visible') {
         lastVideoActivityRef.current = now
         decoderWatchRef.current = null
         lastDecodedFrameCountRef.current = null
@@ -3219,6 +3306,30 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
       // 重建切换画面期间不要误判卡顿
       if (seamlessRebuildRef.current || rebuildInFlightRef.current) {
         lastVideoActivityRef.current = now
+        setIsStalling(false)
+        return
+      }
+
+      // 自管 canvas：<video> 不挂视频轨，元素帧计数会假死；只用 getStats / presenter
+      if (lowLatencyPresenterRef.current?.active) {
+        const pc = peerConnectionRef.current
+        if (pc) {
+          checkDecoderWedge(pc)
+        }
+        const presentFps = lowLatencyPresenterRef.current.getPresentFps()
+        if (presentFps != null && presentFps > 5) {
+          lastVideoActivityRef.current = now
+          setIsStalling(false)
+        }
+        // 真实卡死由 checkDecoderWedge（有流量无 framesDecoded）处理，禁止 monitor-stall 连环要关键帧
+        return
+      }
+
+      if (!video.srcObject) {
+        lastVideoActivityRef.current = now
+        decoderWatchRef.current = null
+        lastDecodedFrameCountRef.current = null
+        lastPlaybackPositionRef.current = null
         setIsStalling(false)
         return
       }
@@ -3492,7 +3603,10 @@ export function useStreamingConnection({ hostId, deviceName, isLikelyLan, videoR
           bitrateKbps,
           jitterBufferDelayMs: jitterResult.avgMs,
           rtpJitterMs,
-          presentFps: presentFpsTrackerRef.current?.getFps() ?? null,
+          presentFps:
+            lowLatencyPresenterRef.current?.getPresentFps() ??
+            presentFpsTrackerRef.current?.getFps() ??
+            null,
           jitterBufferTargetMs,
           playoutDelayHintMs,
           videoWaiting: videoWaitingRef.current,

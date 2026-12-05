@@ -510,6 +510,8 @@ namespace RemotePlay.Controllers
                                 // 复制 ForceUseTurn
                                 if (setting.ValueJson["forceUseTurn"] != null || setting.ValueJson["ForceUseTurn"] != null)
                                     result.ForceUseTurn = config.ForceUseTurn;
+                                if (setting.ValueJson["enableCanvasPresent"] != null || setting.ValueJson["EnableCanvasPresent"] != null)
+                                    result.EnableCanvasPresent = config.EnableCanvasPresent;
                             }
                         }
                         // 如果 ValueJson 为空，尝试从 Value 字段解析 JSON
@@ -531,6 +533,8 @@ namespace RemotePlay.Controllers
                                 // 复制 ForceUseTurn
                                 if (jsonObj["forceUseTurn"] != null || jsonObj["ForceUseTurn"] != null)
                                     result.ForceUseTurn = config.ForceUseTurn;
+                                if (jsonObj["enableCanvasPresent"] != null || jsonObj["EnableCanvasPresent"] != null)
+                                    result.EnableCanvasPresent = config.EnableCanvasPresent;
                             }
                         }
                     }
@@ -653,6 +657,7 @@ namespace RemotePlay.Controllers
 
                 // 总是更新 ForceUseTurn
                 jsonObj["forceUseTurn"] = config.ForceUseTurn;
+                jsonObj["enableCanvasPresent"] = config.EnableCanvasPresent;
 
                 // 使用之前查询的 existingSetting，避免重复查询
                 var setting = existingSetting;
@@ -768,6 +773,12 @@ namespace RemotePlay.Controllers
                 if (forceUseTurnToken != null && forceUseTurnToken.Type == JTokenType.Boolean)
                 {
                     config.ForceUseTurn = forceUseTurnToken.Value<bool>();
+                }
+
+                var enableCanvasPresentToken = json["enableCanvasPresent"] ?? json["EnableCanvasPresent"];
+                if (enableCanvasPresentToken != null && enableCanvasPresentToken.Type == JTokenType.Boolean)
+                {
+                    config.EnableCanvasPresent = enableCanvasPresentToken.Value<bool>();
                 }
 
                 return config;
