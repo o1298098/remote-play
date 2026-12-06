@@ -21,17 +21,48 @@ namespace RemotePlay.Services.WebRTC
                     return sdp;
 
                 var lines = sdp.Split(new[] { "\r\n", "\n" }, StringSplitOptions.None);
-                var optimizedLines = new List<string>(lines.Length);
+                var optimizedLines = new List<string>(lines.Length + 2);
+                string? mediaKind = null;
+                bool msidPending = false;
+
+                void FlushPendingMsid()
+                {
+                    if (!msidPending || mediaKind == null)
+                        return;
+                    int insertAt = optimizedLines.Count;
+                    while (insertAt > 0 && string.IsNullOrWhiteSpace(optimizedLines[insertAt - 1]))
+                        insertAt--;
+                    optimizedLines.Insert(insertAt, BuildIndependentMsidLine(mediaKind));
+                    msidPending = false;
+                }
+
                 foreach (var raw in lines)
                 {
                     var line = raw.Trim();
+                    if (line.StartsWith("m=", StringComparison.Ordinal))
+                    {
+                        FlushPendingMsid();
+                        mediaKind = line.StartsWith("m=audio", StringComparison.Ordinal) ? "audio"
+                            : line.StartsWith("m=video", StringComparison.Ordinal) ? "video"
+                            : null;
+                        msidPending = mediaKind != null;
+                    }
+
                     if (IsUnsupportedRtcpFeedback(line))
                         continue;
                     if (line.StartsWith("a=x-google-flag:", StringComparison.OrdinalIgnoreCase) ||
-                        line.StartsWith("a=minBufferedPlaybackTime", StringComparison.OrdinalIgnoreCase))
+                        line.StartsWith("a=minBufferedPlaybackTime", StringComparison.OrdinalIgnoreCase) ||
+                        line.StartsWith("a=msid:", StringComparison.OrdinalIgnoreCase))
                         continue;
                     optimizedLines.Add(raw);
+
+                    if (msidPending && mediaKind != null && line.StartsWith("a=mid:", StringComparison.Ordinal))
+                    {
+                        optimizedLines.Add(BuildIndependentMsidLine(mediaKind));
+                        msidPending = false;
+                    }
                 }
+                FlushPendingMsid();
 
                 var result = string.Join("\r\n", optimizedLines);
                 if (!result.Contains("v=0") || !result.Contains("m="))
@@ -48,6 +79,14 @@ namespace RemotePlay.Services.WebRTC
                 return sdp;
             }
         }
+
+        /// <summary>
+        /// SIPSorcery 不输出 a=msid；Chrome 会把无 msid 的音视频轨放进同一个 "default" 流，
+        /// 并按 RTCP SR 做 A/V 同步，把视频 jitter buffer 拉高去对齐音频。
+        /// 音视频各用独立 stream id，使其不在同一同步组。
+        /// </summary>
+        private static string BuildIndependentMsidLine(string mediaKind) =>
+            $"a=msid:psrp-{mediaKind} psrp-{mediaKind}-track";
 
         private static bool IsUnsupportedRtcpFeedback(string line)
         {

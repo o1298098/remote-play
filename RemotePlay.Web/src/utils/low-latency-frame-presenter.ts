@@ -1,8 +1,9 @@
 /**
  * 自管呈现：MediaStreamTrack → VideoFrame → canvas，队列硬顶 1 帧。
  *
- * - Safari 18+：MediaStreamTrackProcessor 仅在 Dedicated Worker
- * - Chrome：Worker / 主线程均可；优先 Worker，失败回退主线程
+ * - 优先 Worker + OffscreenCanvas：Worker 内直接按 requestAnimationFrame 绘制，绕开主线程阻塞
+ * - 次选 Worker 传帧回主线程 rAF 绘制（Safari 18+ 等不支持 transferControlToOffscreen 的环境）
+ * - 最后回退主线程 MediaStreamTrackProcessor + rAF 绘制
  */
 
 export type LowLatencyFramePresenter = {
@@ -23,8 +24,9 @@ type TrackProcessorCtor = new (init: { track: MediaStreamTrack }) => {
 
 type WorkerOutMessage =
   | { type: 'pong'; hasProcessor: boolean }
-  | { type: 'started' }
+  | { type: 'started'; mode: 'offscreen' | 'transfer' }
   | { type: 'frame'; frame: VideoFrame }
+  | { type: 'fps'; fps: number }
   | { type: 'error'; message: string }
   | { type: 'ended' }
 
@@ -38,15 +40,58 @@ export function canUseLowLatencyFramePresenter(): boolean {
   return typeof Worker !== 'undefined' || getMainThreadProcessorCtor() != null
 }
 
-function createPresenterState(canvas: HTMLCanvasElement) {
-  const ctx = canvas.getContext('2d', { alpha: false, desynchronized: true })
+/**
+ * 为 OffscreenCanvas 创建一个覆盖在宿主 canvas 位置上的独立 <canvas>，
+ * 避免对 React 持有的宿主 canvas 调用 transferControlToOffscreen 后重连无法复用。
+ */
+function mountOverlayCanvas(
+  host: HTMLCanvasElement
+): { element: HTMLCanvasElement; offscreen: OffscreenCanvas; cleanup: () => void } | null {
+  if (typeof host.transferControlToOffscreen !== 'function' || !host.parentElement) {
+    return null
+  }
+  const el = document.createElement('canvas')
+  el.className = host.className
+  el.style.cssText = host.style.cssText
+  el.style.position = 'absolute'
+  el.style.inset = '0'
+  el.style.pointerEvents = 'none'
+  try {
+    const offscreen = el.transferControlToOffscreen()
+    host.parentElement.insertBefore(el, host.nextSibling)
+    const prevVisibility = host.style.visibility
+    host.style.visibility = 'hidden'
+    return {
+      element: el,
+      offscreen,
+      cleanup: () => {
+        host.style.visibility = prevVisibility
+        try {
+          el.remove()
+        } catch {
+          // ignore
+        }
+      },
+    }
+  } catch (error) {
+    try {
+      el.remove()
+    } catch {
+      // ignore
+    }
+    console.warn('transferControlToOffscreen failed:', error)
+    return null
+  }
+}
+
+function createPresenterState(canvas: HTMLCanvasElement, skipContext = false) {
+  const ctx = skipContext ? null : canvas.getContext('2d', { alpha: false })
   let stopped = false
   let active = false
   let frameCount = 0
   let windowStart = performance.now()
   let lastFps: number | null = null
   let lastFrameAt = 0
-  let drawScheduled = false
   let pending: VideoFrame | null = null
   let rafHandle = 0
 
@@ -60,7 +105,6 @@ function createPresenterState(canvas: HTMLCanvasElement) {
   }
 
   const paint = () => {
-    drawScheduled = false
     if (stopped || !ctx || !pending) {
       return
     }
@@ -88,12 +132,7 @@ function createPresenterState(canvas: HTMLCanvasElement) {
     }
   }
 
-  const schedulePaint = () => {
-    if (stopped || drawScheduled) return
-    drawScheduled = true
-    rafHandle = requestAnimationFrame(paint)
-  }
-
+  /** 严格按 vsync 上屏，每个刷新周期取最新一帧，避免节拍抖动 */
   const enqueue = (frame: VideoFrame) => {
     if (stopped) {
       try {
@@ -111,14 +150,26 @@ function createPresenterState(canvas: HTMLCanvasElement) {
       }
     }
     pending = frame
-    schedulePaint()
+    if (!rafHandle) {
+      rafHandle = requestAnimationFrame(() => {
+        rafHandle = 0
+        paint()
+      })
+    }
+  }
+
+  const recordExternalFps = (fps: number) => {
+    lastFps = fps
+    lastFrameAt = performance.now()
   }
 
   const baseStop = () => {
     stopped = true
     active = false
-    cancelAnimationFrame(rafHandle)
-    drawScheduled = false
+    if (rafHandle) {
+      cancelAnimationFrame(rafHandle)
+      rafHandle = 0
+    }
     if (pending) {
       try {
         pending.close()
@@ -138,6 +189,7 @@ function createPresenterState(canvas: HTMLCanvasElement) {
       active = v
     },
     enqueue,
+    recordExternalFps,
     baseStop,
     getPresentFps: () => {
       if (!active) return null
@@ -268,11 +320,6 @@ async function startWorkerPresenter(options: StartOptions): Promise<LowLatencyFr
     return null
   }
 
-  const state = createPresenterState(options.canvas)
-  if (!state.ctx) {
-    return null
-  }
-
   let worker: Worker
   try {
     worker = new Worker(new URL('./low-latency-frame-presenter.worker.ts', import.meta.url), {
@@ -293,11 +340,23 @@ async function startWorkerPresenter(options: StartOptions): Promise<LowLatencyFr
     return null
   }
 
+  const overlay = mountOverlayCanvas(options.canvas)
+  const state = createPresenterState(options.canvas, !!overlay)
+  if (!overlay && !state.ctx) {
+    try {
+      worker.terminate()
+    } catch {
+      // ignore
+    }
+    return null
+  }
+
   let started = false
   let failed = false
+  let mode: 'offscreen' | 'transfer' = 'transfer'
 
   const requestNext = () => {
-    if (state.stopped || failed) return
+    if (state.stopped || failed || mode === 'offscreen') return
     try {
       worker.postMessage({ type: 'ready' })
     } catch {
@@ -313,11 +372,19 @@ async function startWorkerPresenter(options: StartOptions): Promise<LowLatencyFr
       if (!data || typeof data !== 'object') return
 
       if (data.type === 'started') {
+        mode = data.mode
         started = true
         state.setActive(true)
         window.clearTimeout(timer)
         resolve(true)
-        requestNext()
+        if (mode === 'transfer') {
+          requestNext()
+        }
+        return
+      }
+
+      if (data.type === 'fps') {
+        state.recordExternalFps(data.fps)
         return
       }
 
@@ -331,6 +398,7 @@ async function startWorkerPresenter(options: StartOptions): Promise<LowLatencyFr
         failed = true
         console.warn('low-latency present worker error:', data.message)
         state.baseStop()
+        overlay?.cleanup()
         window.clearTimeout(timer)
         resolve(false)
         try {
@@ -343,6 +411,7 @@ async function startWorkerPresenter(options: StartOptions): Promise<LowLatencyFr
 
       if (data.type === 'ended' && !state.stopped) {
         state.baseStop()
+        overlay?.cleanup()
       }
     }
 
@@ -350,6 +419,7 @@ async function startWorkerPresenter(options: StartOptions): Promise<LowLatencyFr
       failed = true
       console.warn('low-latency present worker crashed:', event.message)
       state.baseStop()
+      overlay?.cleanup()
       window.clearTimeout(timer)
       resolve(false)
     }
@@ -361,6 +431,7 @@ async function startWorkerPresenter(options: StartOptions): Promise<LowLatencyFr
     workerTrack = options.track.clone()
   } catch (error) {
     console.warn('low-latency present track.clone failed:', error)
+    overlay?.cleanup()
     try {
       worker.terminate()
     } catch {
@@ -370,9 +441,17 @@ async function startWorkerPresenter(options: StartOptions): Promise<LowLatencyFr
   }
 
   try {
-    worker.postMessage({ type: 'start', track: workerTrack }, [workerTrack])
+    if (overlay) {
+      worker.postMessage(
+        { type: 'start', track: workerTrack, canvas: overlay.offscreen },
+        [workerTrack, overlay.offscreen]
+      )
+    } else {
+      worker.postMessage({ type: 'start', track: workerTrack }, [workerTrack])
+    }
   } catch (error) {
-    console.warn('low-latency present transfer track failed:', error)
+    console.warn('low-latency present transfer track/canvas failed:', error)
+    overlay?.cleanup()
     try {
       workerTrack.stop()
     } catch {
@@ -388,6 +467,7 @@ async function startWorkerPresenter(options: StartOptions): Promise<LowLatencyFr
 
   const ok = await startedPromise
   if (!ok) {
+    overlay?.cleanup()
     try {
       worker.postMessage({ type: 'stop' })
     } catch {
@@ -401,9 +481,12 @@ async function startWorkerPresenter(options: StartOptions): Promise<LowLatencyFr
     return null
   }
 
+  console.log(`✅ low-latency present: worker (${mode})`)
+
   return {
     stop: () => {
       state.baseStop()
+      overlay?.cleanup()
       try {
         worker.postMessage({ type: 'stop' })
       } catch {
@@ -429,7 +512,6 @@ export async function startLowLatencyFramePresenter(
   try {
     const workerPresenter = await startWorkerPresenter(options)
     if (workerPresenter?.active) {
-      console.log('✅ low-latency present: worker MediaStreamTrackProcessor')
       return workerPresenter
     }
   } catch (error) {

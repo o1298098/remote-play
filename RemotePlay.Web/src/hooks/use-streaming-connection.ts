@@ -617,10 +617,6 @@ export function useStreamingConnection({
   )
 
   const resolveConfiguredTargetMs = useCallback((): number | null => {
-    // 自管 canvas 始终请求 0 延迟，避免 adaptive 把 target 抬回去
-    if (lowLatencyPresenterRef.current?.active) {
-      return 0
-    }
     const pref = jitterBufferPreferenceRef.current
     if (isBrowserManagedJitterBuffer(pref)) {
       return null
@@ -633,13 +629,8 @@ export function useStreamingConnection({
 
   const applyReceiverLatencyHints = useCallback((receiver: RTCRtpReceiver, targetMs?: number | null) => {
     const anyReceiver = receiver as any
-    // 自管呈现开启时强制 0
-    const forceZero = !!lowLatencyPresenterRef.current?.active
-    const preferredTargetMs = forceZero
-      ? 0
-      : targetMs === undefined
-        ? resolveConfiguredTargetMs()
-        : targetMs
+    const preferredTargetMs =
+      targetMs === undefined ? resolveConfiguredTargetMs() : targetMs
     if (preferredTargetMs == null) {
       return
     }
@@ -1888,6 +1879,7 @@ export function useStreamingConnection({
           enabled: event.track.enabled,
           readyState: event.track.readyState,
           streamsCount: event.streams?.length || 0,
+          streamIds: event.streams?.map((s) => s.id) ?? [],
           receiver: event.receiver,
           safariLike,
         })
@@ -2158,7 +2150,7 @@ export function useStreamingConnection({
                     enablePlaybackRateCatchUp: false,
                     muteVideo: !useInlineAudioOnVideo,
                   })
-                  reinforceLatencyHints(peerConnection, 0)
+                  reinforceLatencyHints(peerConnection)
                   console.log('✅ 视频轨道已连接（自管 canvas / Worker Processor）', {
                     safariLike,
                     useInlineAudioOnVideo,
