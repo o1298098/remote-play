@@ -662,14 +662,16 @@ namespace RemotePlay.Services.Streaming.Receiver
                     return;
                 }
 
-                var hint = new PlayoutDelayExtension.PlayoutDelay(pref.MinMs, pref.MaxMs);
+                // 视频 0/0：尽快播放。音频保留小上界，降低欠缓冲爆音风险。
+                var videoHint = PlayoutDelayExtension.PlayoutDelay.Zero;
+                var audioHint = new PlayoutDelayExtension.PlayoutDelay(0, Math.Max(20, Math.Min(40, pref.MaxMs)));
                 _peerConnection.VideoStream?.SetRtpHeaderExtensionValue(
-                    PlayoutDelayExtension.RTP_HEADER_EXTENSION_URI, hint);
+                    PlayoutDelayExtension.RTP_HEADER_EXTENSION_URI, videoHint);
                 _peerConnection.AudioStream?.SetRtpHeaderExtensionValue(
-                    PlayoutDelayExtension.RTP_HEADER_EXTENSION_URI, hint);
+                    PlayoutDelayExtension.RTP_HEADER_EXTENSION_URI, audioHint);
                 _logger.LogDebug(
-                    "Applied playout-delay={Min}/{Max}ms (mode={Mode})",
-                    pref.MinMs, pref.MaxMs, pref.Mode);
+                    "Applied playout-delay video=0/0 audio=0/{AudioMax}ms (mode={Mode})",
+                    Math.Max(20, Math.Min(40, pref.MaxMs)), pref.Mode);
             }
             catch (Exception ex)
             {
@@ -729,7 +731,7 @@ namespace RemotePlay.Services.Streaming.Receiver
                     _videoPipeline = pipeline;
 
                     _logger.LogInformation(
-                        "✅ Video send pipeline initialized (Codec={Codec}, H264 PT={H264}, HEVC PT={Hevc}, pacingFloor={PacingMbps:F0}Mbps)",
+                        "✅ Video send pipeline initialized (Codec={Codec}, path=WebRTC-RTP, H264 PT={H264}, HEVC PT={Hevc}, pacingFloor={PacingMbps:F0}Mbps)",
                         _detectedVideoFormat, _negotiatedPtH264, _negotiatedPtHevc, _targetPacingBitrateBps / 1_000_000.0);
                 }
                 catch (Exception ex)
@@ -1126,6 +1128,7 @@ namespace RemotePlay.Services.Streaming.Receiver
                         _keepaliveDataChannel = null;
                     }
                     catch { }
+
                 }
                 
                 VideoPipeline? pipeline;

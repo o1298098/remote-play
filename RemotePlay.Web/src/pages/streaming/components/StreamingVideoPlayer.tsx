@@ -1,4 +1,4 @@
-import { forwardRef, useRef, useEffect } from 'react'
+import { forwardRef, useRef, useEffect, type RefObject } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Button } from '@/components/ui/button'
 import { useDevice } from '@/hooks/use-device'
@@ -7,21 +7,24 @@ interface StreamingVideoPlayerProps {
   isConnected: boolean
   isConnecting: boolean
   onConnect: () => void
+  /** 自管低延迟呈现用 canvas */
+  canvasRef?: RefObject<HTMLCanvasElement>
 }
 
 export const StreamingVideoPlayer = forwardRef<HTMLVideoElement, StreamingVideoPlayerProps>(
-  ({ isConnected, isConnecting, onConnect }, ref) => {
+  ({ isConnected, isConnecting, onConnect, canvasRef }, ref) => {
     const { t } = useTranslation()
     const { isMobile } = useDevice()
     const containerRef = useRef<HTMLDivElement>(null)
     const videoElementRef = useRef<HTMLVideoElement | null>(null)
 
-    // 合并 ref
+    // 合并 video ref
     useEffect(() => {
+      const node = videoElementRef.current
       if (typeof ref === 'function') {
-        ref(videoElementRef.current)
+        ref(node)
       } else if (ref) {
-        ref.current = videoElementRef.current
+        ref.current = node
       }
     }, [ref])
 
@@ -32,7 +35,6 @@ export const StreamingVideoPlayer = forwardRef<HTMLVideoElement, StreamingVideoP
       const videoElement = videoElementRef.current
       if (!videoElement) return
 
-      // 退出全屏的函数（只退出视频元素的全屏）
       const exitFullscreen = () => {
         const fullscreenElement =
           document.fullscreenElement ||
@@ -40,7 +42,6 @@ export const StreamingVideoPlayer = forwardRef<HTMLVideoElement, StreamingVideoP
           (document as any).mozFullScreenElement ||
           (document as any).msFullscreenElement
 
-        // 只有当全屏元素是视频元素或容器时才退出
         if (fullscreenElement === videoElement || fullscreenElement === containerRef.current) {
           if (document.fullscreenElement) {
             document.exitFullscreen().catch(() => {})
@@ -54,7 +55,6 @@ export const StreamingVideoPlayer = forwardRef<HTMLVideoElement, StreamingVideoP
         }
       }
 
-      // 检查并退出全屏的函数（只退出视频元素的全屏，不退出页面全屏）
       const checkAndExitFullscreen = () => {
         const fullscreenElement =
           document.fullscreenElement ||
@@ -62,18 +62,15 @@ export const StreamingVideoPlayer = forwardRef<HTMLVideoElement, StreamingVideoP
           (document as any).mozFullScreenElement ||
           (document as any).msFullscreenElement
 
-        // 只有当全屏元素是视频元素本身时才退出（允许页面全屏）
         if (fullscreenElement === videoElement || fullscreenElement === containerRef.current) {
           exitFullscreen()
         }
       }
 
-      // 监听全屏变化事件，如果视频元素进入全屏则立即退出
       const fullscreenChangeHandler = () => {
         checkAndExitFullscreen()
       }
 
-      // 监听所有全屏相关事件
       const events = [
         'fullscreenchange',
         'webkitfullscreenchange',
@@ -85,7 +82,6 @@ export const StreamingVideoPlayer = forwardRef<HTMLVideoElement, StreamingVideoP
         document.addEventListener(event, fullscreenChangeHandler)
       })
 
-      // 阻止视频元素的全屏请求
       const preventFullscreen = (e: Event) => {
         e.preventDefault()
         e.stopPropagation()
@@ -93,7 +89,6 @@ export const StreamingVideoPlayer = forwardRef<HTMLVideoElement, StreamingVideoP
         return false
       }
 
-      // 阻止双击全屏
       const preventDoubleClick = (e: MouseEvent) => {
         if (e.detail === 2) {
           e.preventDefault()
@@ -105,7 +100,6 @@ export const StreamingVideoPlayer = forwardRef<HTMLVideoElement, StreamingVideoP
       videoElement.addEventListener('webkitbeginfullscreen', preventFullscreen as EventListener)
       videoElement.addEventListener('webkitendfullscreen', preventFullscreen as EventListener)
 
-      // 在视频元素上拦截全屏 API 调用
       const originalRequestFullscreen = videoElement.requestFullscreen
       const originalWebkitRequestFullscreen = (videoElement as any).webkitRequestFullscreen
       const originalMozRequestFullScreen = (videoElement as any).mozRequestFullScreen
@@ -124,7 +118,6 @@ export const StreamingVideoPlayer = forwardRef<HTMLVideoElement, StreamingVideoP
         return Promise.reject(new Error('Fullscreen is disabled on mobile'))
       }
 
-      // 定期检查全屏状态（防止某些浏览器绕过事件）
       const checkInterval = setInterval(() => {
         checkAndExitFullscreen()
       }, 500)
@@ -138,7 +131,6 @@ export const StreamingVideoPlayer = forwardRef<HTMLVideoElement, StreamingVideoP
         videoElement.removeEventListener('webkitendfullscreen', preventFullscreen as EventListener)
         clearInterval(checkInterval)
 
-        // 恢复原始 API
         videoElement.requestFullscreen = originalRequestFullscreen
         ;(videoElement as any).webkitRequestFullscreen = originalWebkitRequestFullscreen
         ;(videoElement as any).mozRequestFullScreen = originalMozRequestFullScreen
@@ -149,24 +141,35 @@ export const StreamingVideoPlayer = forwardRef<HTMLVideoElement, StreamingVideoP
     return (
       <div
         ref={containerRef}
-        className="w-full h-full bg-black flex items-center justify-center fullscreen-container"
+        className="w-full h-full bg-black flex items-center justify-center fullscreen-container relative"
         style={{
           width: '100%',
           height: '100%',
-          // 在移动端禁用全屏相关的样式
           ...(isMobile && {
             position: 'relative',
             overflow: 'hidden',
           }),
         }}
         onDoubleClick={(e) => {
-          // 在移动端阻止容器双击全屏
           if (isMobile) {
             e.preventDefault()
             e.stopPropagation()
           }
         }}
       >
+        {/* 自管呈现 canvas：只画最新帧；video 隐藏供 WebRTC 解码 / Safari 回退 */}
+        <canvas
+          ref={canvasRef}
+          className="w-full h-full object-contain bg-black no-select"
+          style={{
+            width: '100%',
+            height: '100%',
+            objectFit: 'contain',
+            backgroundColor: '#000000',
+            touchAction: 'none',
+            WebkitTouchCallout: 'none',
+          }}
+        />
         <video
           ref={videoElementRef}
           autoPlay
@@ -175,7 +178,7 @@ export const StreamingVideoPlayer = forwardRef<HTMLVideoElement, StreamingVideoP
           preload="auto"
           controls={false}
           disablePictureInPicture
-          className="w-full h-full object-contain bg-black no-select"
+          className="absolute inset-0 w-full h-full object-contain bg-black no-select"
           style={{
             width: '100%',
             height: '100%',
@@ -184,37 +187,29 @@ export const StreamingVideoPlayer = forwardRef<HTMLVideoElement, StreamingVideoP
             background: '#000000',
             touchAction: 'none',
             WebkitTouchCallout: 'none',
-            // 禁用全屏相关的 CSS 属性
+            opacity: 0,
+            pointerEvents: 'none',
             ...(isMobile && {
-              pointerEvents: 'auto',
-              // iOS Safari 特殊样式，防止全屏
               WebkitPlaysinline: 'true',
             }),
           } as React.CSSProperties}
           tabIndex={-1}
           onTouchStart={(e) => {
-            // 防止移动端默认行为（如长按显示菜单、双击缩放等）
-            if (isMobile) {
-              if (e.touches.length > 1) {
-                e.preventDefault()
-              }
+            if (isMobile && e.touches.length > 1) {
+              e.preventDefault()
             }
           }}
           onContextMenu={(e) => {
-            // 禁用右键菜单，防止显示播放器控制选项
             e.preventDefault()
           }}
           onDoubleClick={(e) => {
-            // 在移动端阻止双击全屏
             if (isMobile) {
               e.preventDefault()
               e.stopPropagation()
             }
           }}
           onClick={(e) => {
-            // 在移动端阻止点击可能触发的全屏行为
             if (isMobile) {
-              // 不阻止点击事件本身，只阻止可能的全屏行为
               e.stopPropagation()
             }
           }}
@@ -227,8 +222,8 @@ export const StreamingVideoPlayer = forwardRef<HTMLVideoElement, StreamingVideoP
               </p>
               {!isConnecting && (
                 <div className="pointer-events-auto">
-                  <Button 
-                    onClick={onConnect} 
+                  <Button
+                    onClick={onConnect}
                     className="bg-blue-600 hover:bg-blue-700 min-h-[44px] px-6"
                   >
                     {t('streaming.videoPlayer.start')}
@@ -244,4 +239,3 @@ export const StreamingVideoPlayer = forwardRef<HTMLVideoElement, StreamingVideoP
 )
 
 StreamingVideoPlayer.displayName = 'StreamingVideoPlayer'
-

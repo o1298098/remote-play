@@ -47,6 +47,8 @@ namespace RemotePlay.Services.Streaming.Receiver.Video
         private long _lastHighQueueAgeLogTicks;
         private long _pacingBudgetBytes;
         private long _lastPacingTicks;
+        /// <summary>上一帧实际发出的墙钟；用于按实时推进 RTP 时间戳，避免固定 60fps cadence 在突发发送时把浏览器 JB 堆高。</summary>
+        private long _lastRtpWallTicks;
         // 默认按局域网高码率预留；过低会在 4K/高码率 IDR 时把发送线程拖死 → 超时丢 P → HEVC 楔死
         private int _pacingBitrateBps = 80_000_000;
         private int _consecutiveDeadlineDrops;
@@ -280,8 +282,6 @@ namespace RemotePlay.Services.Streaming.Receiver.Video
                         continue;
                     }
 
-                    // 使用固定 60fps RTP cadence，避免把到达抖动写进媒体时钟
-                    uint duration = DEFAULT_FRAME_DURATION;
                     try
                     {
                         long sendStart = Stopwatch.GetTimestamp();
@@ -305,7 +305,23 @@ namespace RemotePlay.Services.Streaming.Receiver.Video
                         }
 
                         _consecutiveDeadlineDrops = 0;
+
+                        uint duration = DEFAULT_FRAME_DURATION;
+
                         await PaceAsync(frame.Data.Length, _cts.Token);
+
+                        // 按墙钟推进 RTP 时间戳，避免固定 60fps cadence 在突发发送时把浏览器 JB 堆高
+                        long rtpNow = Stopwatch.GetTimestamp();
+                        long lastRtpWall = Interlocked.Read(ref _lastRtpWallTicks);
+                        if (lastRtpWall > 0)
+                        {
+                            double elapsedSec = Stopwatch.GetElapsedTime(lastRtpWall, rtpNow).TotalSeconds;
+                            duration = (uint)Math.Clamp(
+                                elapsedSec * VIDEO_CLOCK_RATE,
+                                VIDEO_CLOCK_RATE / 120.0,  // ~8.3ms
+                                VIDEO_CLOCK_RATE / 30.0); // ~33ms
+                        }
+                        Interlocked.Exchange(ref _lastRtpWallTicks, rtpNow);
 
                         if (_packetizer != null)
                         {

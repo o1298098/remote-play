@@ -71,6 +71,8 @@ export interface WebRTCConfig {
   turnServers: TurnServerConfig[]
   preferLanCandidates?: boolean
   forceUseTurn?: boolean
+  /** Canvas 低延迟呈现；默认 true */
+  enableCanvasPresent?: boolean
 }
 
 export interface TurnServerConfig {

@@ -168,16 +168,20 @@ export function optimizeVideoForLowLatency(
     if (!enableRateCatchUp || jitterBufferMs == null || !Number.isFinite(jitterBufferMs)) {
       return
     }
-    if (isLiveStream() && !enableRateCatchUp) {
-      return
-    }
-    // Safari：缓冲偏高时短暂加速，把积压追上
+    void isLiveStream
+
+    // JB 积压时加速追最新帧。>500ms 时加大力度，避免挂在 1s 附近慢慢渗
     if (jitterBufferMs >= 80) {
-      const rate = jitterBufferMs >= 200 ? 1.12 : 1.06
+      let rate = 1.08
+      if (jitterBufferMs >= 800) rate = 1.45
+      else if (jitterBufferMs >= 500) rate = 1.35
+      else if (jitterBufferMs >= 300) rate = 1.22
+      else if (jitterBufferMs >= 200) rate = 1.15
+      else if (jitterBufferMs >= 120) rate = 1.1
       video.playbackRate = rate
       video.defaultPlaybackRate = rate
-      catchUpUntil = performance.now() + Math.min(1500, jitterBufferMs * 2)
-    } else if (jitterBufferMs < 40 && performance.now() > catchUpUntil) {
+      catchUpUntil = performance.now() + Math.min(3000, Math.max(1000, jitterBufferMs * 2))
+    } else if (jitterBufferMs < 45 && performance.now() > catchUpUntil) {
       video.playbackRate = 1
       video.defaultPlaybackRate = 1
     }
@@ -194,7 +198,7 @@ export function optimizeVideoForLowLatency(
   }
 }
 
-/** 由统计循环调用：在 Safari 上用 playbackRate 消化过高的 jitter buffer */
+/** 由统计循环调用：用 playbackRate 消化过高的 jitter buffer */
 export function catchUpVideoLatency(video: HTMLVideoElement | null, jitterBufferMs: number | null) {
   if (!video) return
   const fn = (video as any).__psrpCatchUpLatency
@@ -294,8 +298,12 @@ export function createAdaptiveJitterTargetController(options?: {
       const jb = input.jitterBufferMs
       const rtpJitter = input.rtpJitterMs
       const waitingEvents = input.waitingEventCount ?? 0
+      const rtpOk =
+        rtpJitter == null || !Number.isFinite(rtpJitter) || rtpJitter < 10
+      const rtpHigh =
+        typeof rtpJitter === 'number' && Number.isFinite(rtpJitter) && rtpJitter >= 20
 
-      // 快升：有卡顿 / waiting / 实测 JB 远超目标 / RTP 抖动偏大
+      // 快升：仅真实卡顿 / waiting / RTP 抖动时加缓冲
       if (freezeDelta > 0) {
         next += 30 * Math.min(freezeDelta, 3)
         stableTicks = 0
@@ -304,12 +312,21 @@ export function createAdaptiveJitterTargetController(options?: {
         next += 20
         stableTicks = 0
       }
-      if (typeof jb === 'number' && Number.isFinite(jb) && jb > Math.max(300, targetMs * 2)) {
-        next += 20
+      if (rtpHigh) {
+        next += 15
         stableTicks = 0
       }
-      if (typeof rtpJitter === 'number' && Number.isFinite(rtpJitter) && rtpJitter >= 20) {
-        next += 15
+
+      // 网络干净但 JB 远超目标 → 积压棘轮，压低 target 促排空（勿再抬高）
+      if (
+        typeof jb === 'number' &&
+        Number.isFinite(jb) &&
+        jb > Math.max(200, targetMs * 2.5) &&
+        freezeDelta === 0 &&
+        waitingEvents <= 0 &&
+        rtpOk
+      ) {
+        next -= 15
         stableTicks = 0
       }
 
@@ -319,16 +336,12 @@ export function createAdaptiveJitterTargetController(options?: {
         Number.isFinite(jb) &&
         jb <= targetMs * 1.4 &&
         jb >= Math.min(40, targetMs * 0.35)
-      const rtpOk =
-        rtpJitter == null || !Number.isFinite(rtpJitter) || rtpJitter < 10
       if (freezeDelta === 0 && waitingEvents <= 0 && jbOk && rtpOk) {
         stableTicks += 1
         if (stableTicks >= 3) {
           next -= 5
           stableTicks = 0
         }
-      } else if (freezeDelta === 0 && waitingEvents <= 0) {
-        // 未达升降条件时保持计数，但不清零太狠——仅在明确异常时已清零
       }
 
       next = quantize(clamp(next))

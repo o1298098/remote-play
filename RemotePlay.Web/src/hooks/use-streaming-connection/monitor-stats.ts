@@ -18,7 +18,7 @@ export interface StreamingMonitorStats {
   rtpJitterMs: number | null
   /** framesDecoded 区间帧率 */
   fps: number | null
-  /** requestVideoFrameCallback 呈现帧率 */
+  /** requestVideoFrameCallback / canvas 呈现帧率 */
   presentFps: number | null
   streamingDurationMs: number | null
   frameCountHistory: FrameCountDataPoint[]

@@ -172,11 +172,17 @@ namespace RemotePlay.Services.Streaming
                     ulong total = received + lost;
                     _packetLoss = total > 0 ? (double)lost / total : 0;
                     
-                    if (total > 0 && (packetCount % 25 == 0 || _packetLoss >= 0.005))
+                    // 周期统计仅 Debug；有可感知丢包时升到 Information
+                    if (total > 0)
                     {
-                        _logger.LogInformation(
-                            "Congestion control stats: received={Received}, lost={Lost}, total={Total}, loss_rate={LossRate:P2}",
-                            received, lost, total, _packetLoss);
+                        var statsLevel = _packetLoss >= 0.005 ? LogLevel.Information : LogLevel.Debug;
+                        if (statsLevel == LogLevel.Information || packetCount % 25 == 0)
+                        {
+                            _logger.Log(
+                                statsLevel,
+                                "Congestion control stats: received={Received}, lost={Lost}, total={Total}, loss_rate={LossRate:P2}",
+                                received, lost, total, _packetLoss);
+                        }
                     }
                     
                     if (_packetLoss > _packetLossMax)
