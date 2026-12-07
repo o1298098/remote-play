@@ -228,6 +228,9 @@ export class GamepadService {
         return
       }
 
+      // 先注册下一帧：即使本帧内任何逻辑抛异常，轮询也不会永久停止
+      this.pollingInterval = requestAnimationFrame(poll)
+
       // 更新所有手柄状态
       const gamepads = navigator.getGamepads()
       for (let i = 0; i < gamepads.length; i++) {
@@ -236,9 +239,6 @@ export class GamepadService {
           this.updateGamepadState(gamepad)
         }
       }
-
-      // 继续轮询
-      this.pollingInterval = requestAnimationFrame(poll)
     }
 
     this.pollingInterval = requestAnimationFrame(poll)

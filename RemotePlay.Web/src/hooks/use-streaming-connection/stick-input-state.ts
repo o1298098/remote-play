@@ -5,8 +5,10 @@ import {
   QUICK_HOLD_RELEASE_THRESHOLD,
   QUICK_HOLD_DURATION_MS,
   STICK_RADIAL_DEADZONE,
-  MOUSE_DECAY_HALF_LIFE_MS,
-  MOUSE_IDLE_THRESHOLD,
+  MOUSE_FULL_SPEED_PX_PER_SEC,
+  MOUSE_VELOCITY_WINDOW_MS,
+  MOUSE_OUTPUT_DEADZONE_COMP,
+  MOUSE_RESPONSE_EXPONENT,
   clamp,
   clamp01,
   getTimestamp,
@@ -51,11 +53,17 @@ interface StickHoldState {
   }
 }
 
+interface MouseSample {
+  t: number
+  dx: number
+  dy: number
+}
+
 interface MouseState {
   isPointerLocked: boolean
-  velocityX: number
-  velocityY: number
-  lastUpdateTime: number
+  samples: MouseSample[]
+  strokeStartX: number
+  strokeStartY: number
 }
 
 export interface NormalizedStickState {
@@ -84,8 +92,6 @@ export const useStickInputState = () => {
     rightStick: { x: 0, y: 0 },
   })
 
-  // 虚拟摇杆当前值（由移动端虚拟摇杆组件更新）
-  // 虚拟摇杆状态现在使用全局模块，不再使用本地 ref
   const keyboardLeftStickRef = useRef<StickVector>({ x: 0, y: 0 })
   const stickHoldRef = useRef<StickHoldState>(createStickHoldState())
   const triggerStateRef = useRef<TriggerState>({
@@ -94,45 +100,65 @@ export const useStickInputState = () => {
   })
   const mouseStateRef = useRef<MouseState>({
     isPointerLocked: false,
-    velocityX: 0,
-    velocityY: 0,
-    lastUpdateTime: getTimestamp(),
+    samples: [],
+    strokeStartX: 0,
+    strokeStartY: 0,
   })
 
-  const applyMouseDecay = useCallback(() => {
+  const clearMouseState = useCallback(() => {
     const mouseState = mouseStateRef.current
+    mouseState.samples.length = 0
+    mouseState.strokeStartX = 0
+    mouseState.strokeStartY = 0
+  }, [])
+
+  /**
+   * 滑动窗口测速（类似 Steam Input 的 Mouse Joystick）：
+   * - 持续移动时窗口内始终有样本，输出连续稳定，不会在帧间掉回 0 打断游戏的摇杆加速；
+   * - 起步阶段按实际已经过的时间（下限 8ms）折算，第一包即满响应，不慢半拍；
+   * - 停手超过窗口时长（32ms）后样本自然过期，干净归零。
+   */
+  const computeMouseStick = useCallback((): StickVector => {
+    const mouseState = mouseStateRef.current
+    if (!mouseState.isPointerLocked || mouseState.samples.length === 0) {
+      return { x: 0, y: 0 }
+    }
+
     const now = getTimestamp()
-
-    if (!mouseState.isPointerLocked && mouseState.velocityX === 0 && mouseState.velocityY === 0) {
-      mouseState.lastUpdateTime = now
-      return
+    const cutoff = now - MOUSE_VELOCITY_WINDOW_MS
+    const samples = mouseState.samples
+    while (samples.length > 0 && samples[0].t < cutoff) {
+      samples.shift()
+    }
+    if (samples.length === 0) {
+      mouseState.strokeStartX = 0
+      mouseState.strokeStartY = 0
+      return { x: 0, y: 0 }
     }
 
-    const delta = Math.max(0, now - mouseState.lastUpdateTime)
-    if (delta === 0) {
-      return
+    let sumX = 0
+    let sumY = 0
+    for (let i = 0; i < samples.length; i++) {
+      sumX += samples[i].dx
+      sumY += samples[i].dy
     }
 
-    if (!mouseState.isPointerLocked) {
-      mouseState.velocityX = 0
-      mouseState.velocityY = 0
-      mouseState.lastUpdateTime = now
-      return
+    const spanX = Math.min(MOUSE_VELOCITY_WINDOW_MS, Math.max(8, now - mouseState.strokeStartX))
+    const spanY = Math.min(MOUSE_VELOCITY_WINDOW_MS, Math.max(8, now - mouseState.strokeStartY))
+    const vx = (sumX * 1000) / spanX
+    const vy = (sumY * 1000) / spanY
+
+    const normX = vx / MOUSE_FULL_SPEED_PX_PER_SEC
+    const normY = vy / MOUSE_FULL_SPEED_PX_PER_SEC
+    const magnitude = Math.hypot(normX, normY)
+    if (magnitude === 0) {
+      return { x: 0, y: 0 }
     }
 
-    const decayFactor = Math.pow(0.5, delta / MOUSE_DECAY_HALF_LIFE_MS)
-
-    mouseState.velocityX *= decayFactor
-    mouseState.velocityY *= decayFactor
-
-    if (Math.abs(mouseState.velocityX) < MOUSE_IDLE_THRESHOLD) {
-      mouseState.velocityX = 0
-    }
-    if (Math.abs(mouseState.velocityY) < MOUSE_IDLE_THRESHOLD) {
-      mouseState.velocityY = 0
-    }
-
-    mouseState.lastUpdateTime = now
+    const curved = Math.pow(Math.min(1, magnitude), MOUSE_RESPONSE_EXPONENT)
+    const scaled = MOUSE_OUTPUT_DEADZONE_COMP + (1 - MOUSE_OUTPUT_DEADZONE_COMP) * curved
+    const ratio = scaled / magnitude
+    return { x: normX * ratio, y: normY * ratio }
   }, [])
 
   const applyHold = useCallback((stick: 'left' | 'right', axis: 'x' | 'y', value: number, now: number) => {
@@ -175,9 +201,7 @@ export const useStickInputState = () => {
   }, [])
 
   const getNormalizedState = useCallback((): NormalizedStickState => {
-    applyMouseDecay()
     const { leftStick, rightStick } = stickStateRef.current
-    const mouseState = mouseStateRef.current
     const triggerState = triggerStateRef.current
     const keyboardLeftStick = keyboardLeftStickRef.current
     const now = getTimestamp()
@@ -202,26 +226,20 @@ export const useStickInputState = () => {
       y: clamp(rightGamepadRawBase.y),
     }
 
-    const hasMouseInput = mouseState.isPointerLocked || mouseState.velocityX !== 0 || mouseState.velocityY !== 0
-    const rightRaw = hasMouseInput
-      ? {
-          x: clamp(rightGamepadRaw.x + mouseState.velocityX),
-          y: clamp(rightGamepadRaw.y + mouseState.velocityY),
-        }
-      : rightGamepadRaw
+    const mouseStick = computeMouseStick()
 
     const leftDeadzone = applyRadialDeadzone(leftRaw.x, leftRaw.y)
-    const rightDeadzone = applyRadialDeadzone(rightRaw.x, rightRaw.y)
+    const rightDeadzone = applyRadialDeadzone(rightGamepadRaw.x, rightGamepadRaw.y)
 
     return {
       leftX: applyHold('left', 'x', leftDeadzone.x, now),
       leftY: applyHold('left', 'y', leftDeadzone.y, now),
-      rightX: applyHold('right', 'x', rightDeadzone.x, now),
-      rightY: applyHold('right', 'y', rightDeadzone.y, now),
+      rightX: clamp(applyHold('right', 'x', rightDeadzone.x, now) + mouseStick.x),
+      rightY: clamp(applyHold('right', 'y', rightDeadzone.y, now) + mouseStick.y),
       l2: clamp01(triggerState.l2),
       r2: clamp01(triggerState.r2),
     }
-  }, [applyHold, applyMouseDecay, applyRadialDeadzone])
+  }, [applyHold, applyRadialDeadzone, computeMouseStick])
 
   const snapshotGamepadAxes = useCallback((gamepad: Gamepad) => {
     if (gamepad.axes.length >= 2) {
@@ -249,19 +267,49 @@ export const useStickInputState = () => {
   }, [])
 
   const setPointerLock = useCallback((isLocked: boolean) => {
-    const mouseState = mouseStateRef.current
-    mouseState.isPointerLocked = isLocked
-    mouseState.velocityX = 0
-    mouseState.velocityY = 0
-    mouseState.lastUpdateTime = getTimestamp()
+    mouseStateRef.current.isPointerLocked = isLocked
+    clearMouseState()
+  }, [clearMouseState])
 
-  }, [])
-
-  const setMouseVelocity = useCallback((x: number, y: number, timestamp?: number) => {
+  /** 记录鼠标位移样本；若某轴反向则清掉该轴旧样本，让急停变向零延迟 */
+  const addMouseDelta = useCallback((deltaX: number, deltaY: number): boolean => {
     const mouseState = mouseStateRef.current
-    mouseState.velocityX = clamp(x)
-    mouseState.velocityY = clamp(y)
-    mouseState.lastUpdateTime = timestamp ?? getTimestamp()
+    const now = getTimestamp()
+    const cutoff = now - MOUSE_VELOCITY_WINDOW_MS
+    const samples = mouseState.samples
+
+    while (samples.length > 0 && samples[0].t < cutoff) {
+      samples.shift()
+    }
+
+    const wasIdle = samples.length === 0
+    let sumX = 0
+    let sumY = 0
+    for (let i = 0; i < samples.length; i++) {
+      sumX += samples[i].dx
+      sumY += samples[i].dy
+    }
+
+    if (deltaX !== 0) {
+      if (sumX === 0 || deltaX * sumX < 0) {
+        for (let i = 0; i < samples.length; i++) samples[i].dx = 0
+        mouseState.strokeStartX = now
+      } else if (mouseState.strokeStartX === 0) {
+        mouseState.strokeStartX = now
+      }
+    }
+
+    if (deltaY !== 0) {
+      if (sumY === 0 || deltaY * sumY < 0) {
+        for (let i = 0; i < samples.length; i++) samples[i].dy = 0
+        mouseState.strokeStartY = now
+      } else if (mouseState.strokeStartY === 0) {
+        mouseState.strokeStartY = now
+      }
+    }
+
+    samples.push({ t: now, dx: deltaX, dy: deltaY })
+    return wasIdle
   }, [])
 
   const setKeyboardLeftStick = useCallback((x: number, y: number) => {
@@ -278,8 +326,6 @@ export const useStickInputState = () => {
 
   const isPointerLocked = useCallback(() => mouseStateRef.current.isPointerLocked, [])
 
-  // setVirtualStick 和 setVirtualStickActive 现在使用全局模块，不再需要本地实现
-
   const reset = useCallback(() => {
     stickStateRef.current.leftStick.x = 0
     stickStateRef.current.leftStick.y = 0
@@ -288,11 +334,8 @@ export const useStickInputState = () => {
 
     stickHoldRef.current = createStickHoldState()
 
-    const mouseState = mouseStateRef.current
-    mouseState.isPointerLocked = false
-    mouseState.velocityX = 0
-    mouseState.velocityY = 0
-    mouseState.lastUpdateTime = getTimestamp()
+    mouseStateRef.current.isPointerLocked = false
+    clearMouseState()
 
     const keyboardStick = keyboardLeftStickRef.current
     keyboardStick.x = 0
@@ -300,7 +343,7 @@ export const useStickInputState = () => {
 
     triggerStateRef.current.l2 = 0
     triggerStateRef.current.r2 = 0
-  }, [])
+  }, [clearMouseState])
 
   return {
     stickStateRef,
@@ -308,11 +351,10 @@ export const useStickInputState = () => {
     snapshotGamepadAxes,
     handleGamepadAxis,
     setPointerLock,
-    setMouseVelocity,
+    addMouseDelta,
     setKeyboardLeftStick,
     setTriggerPressure,
     isPointerLocked,
     reset,
   }
 }
-

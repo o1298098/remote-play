@@ -193,6 +193,29 @@ export function MobileStatsBar({ stats }: MobileStatsBarProps) {
             </span>
           </div>
 
+          {/* 分隔符 */}
+          <span className="text-white/30 flex-shrink-0" style={{ textShadow: '0 1px 2px rgba(0, 0, 0, 0.8)' }}>|</span>
+
+          {/* PS5 上游丢包 */}
+          <div className="flex items-center gap-1.5 flex-shrink-0" style={{ width: '92px' }}>
+            <span className="text-white/60 whitespace-nowrap text-[8px] flex-shrink-0 overflow-hidden" style={{ textShadow: '0 1px 3px rgba(0, 0, 0, 0.8)', width: '44px', textOverflow: 'ellipsis' }}>PS5 Loss:</span>
+            <span
+              className={`font-medium whitespace-nowrap text-right flex-shrink-0 ${
+                (stats?.upstreamLossPct ?? 0) >= 5
+                  ? 'text-red-400'
+                  : (stats?.upstreamLossPct ?? 0) >= 1
+                    ? 'text-amber-300'
+                    : ''
+              }`}
+              style={{
+                textShadow: '0 1px 3px rgba(0, 0, 0, 0.9), 0 0 4px rgba(0, 0, 0, 0.6)',
+                width: '44px',
+              }}
+            >
+              {stats?.upstreamLossPct == null ? '--' : `${stats.upstreamLossPct.toFixed(1)}%`}
+            </span>
+          </div>
+
         </div>
       </div>
       {/* 隐藏滚动条样式 */}

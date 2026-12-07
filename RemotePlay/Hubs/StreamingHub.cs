@@ -118,11 +118,11 @@ namespace RemotePlay.Hubs
         /// <summary>
         /// 浏览器定期回传的视频接收统计：写入诊断，并驱动质量控制器 / CongestionReport
         /// </summary>
-        public Task ReportClientStats(string sessionId, ClientVideoStats stats)
+        public async Task ReportClientStats(string sessionId, ClientVideoStats stats)
         {
             if (stats == null)
             {
-                return Task.CompletedTask;
+                return;
             }
 
             if (!string.IsNullOrWhiteSpace(sessionId))
@@ -131,11 +131,24 @@ namespace RemotePlay.Hubs
 
                 var session = _signalingService.GetSession(sessionId);
                 session?.Receiver?.QualityController.UpdateClientStats(stats);
+
+                if (session?.StreamingSessionId is Guid streamingSessionId)
+                {
+                    var stream = await _streamingService.GetStreamAsync(streamingSessionId);
+                    var upstream = stream?.GetRecentUpstreamLossStats();
+                    var sendStats = session.Receiver?.GetVideoSendStats();
+                    await Clients.Caller.SendAsync("UpstreamStats", new
+                    {
+                        upstreamLossPct = upstream?.LossPct,
+                        upstreamLostPackets = upstream.HasValue ? (long?)upstream.Value.LostPackets : null,
+                        serverDroppedFrames = sendStats?.dropped,
+                    });
+                }
             }
 
             if (_diagnosticsCapture.IsEnabled)
             {
-                return Task.CompletedTask;
+                return;
             }
 
             _logger.LogDebug(
@@ -152,8 +165,6 @@ namespace RemotePlay.Hubs
                 stats.JitterBufferTargetMs, stats.PlayoutDelayHintMs, stats.VideoWaiting, stats.WaitingEventCount,
                 stats.DocumentHidden, stats.VideoPaused, stats.VideoReadyState,
                 stats.DecoderImplementation, stats.Codec, stats.FrameWidth, stats.FrameHeight);
-
-            return Task.CompletedTask;
         }
 
         /// <summary>

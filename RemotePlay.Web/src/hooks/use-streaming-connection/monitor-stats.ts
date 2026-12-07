@@ -22,9 +22,12 @@ export interface StreamingMonitorStats {
   presentFps: number | null
   streamingDurationMs: number | null
   frameCountHistory: FrameCountDataPoint[]
-  /** 区间丢包率 % */
+  /** 区间丢包率 %（后端→浏览器 WebRTC 段） */
   packetLossPct: number | null
   packetsLostDelta: number | null
+  /** PS5→后端上游丢包率 %（最近 ~2s 窗口） */
+  upstreamLossPct: number | null
+  upstreamLostPackets: number | null
   nackCountDelta: number | null
   pliCountDelta: number | null
   freezeCountDelta: number | null

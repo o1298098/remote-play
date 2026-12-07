@@ -506,37 +506,52 @@ namespace RemotePlay.Services.Streaming.Pipeline
             if (frameData == null || frameData.Length < 10)
                 return false;
 
-            int searchStart = frameData.Length > 64 ? 64 : 0;
+            bool isHevc = string.Equals(_detectedCodec, "hevc", StringComparison.OrdinalIgnoreCase) ||
+                          string.Equals(_detectedCodec, "h265", StringComparison.OrdinalIgnoreCase);
 
-            for (int i = searchStart; i < frameData.Length - 4; i++)
+            for (int i = 0; i + 3 < frameData.Length; i++)
             {
-                if (frameData[i] == 0x00 && frameData[i + 1] == 0x00)
+                if (frameData[i] != 0x00 || frameData[i + 1] != 0x00)
                 {
-                    int nalStart = -1;
-                    if (i + 3 < frameData.Length && frameData[i + 2] == 0x00 && frameData[i + 3] == 0x01)
-                    {
-                        nalStart = i + 4;
-                    }
-                    else if (i + 2 < frameData.Length && frameData[i + 2] == 0x01)
-                    {
-                        nalStart = i + 3;
-                    }
-
-                    if (nalStart >= 0 && nalStart < frameData.Length)
-                    {
-                        byte nalHeader = frameData[nalStart];
-
-                        // H.264: NAL type 5 = IDR
-                        byte h264Type = (byte)(nalHeader & 0x1F);
-                        if (h264Type == 5)
-                            return true;
-
-                        // H.265: IRAP（BLA/IDR/CRA = 16..21），PS5 常用 CRA(21) 作随机接入点
-                        byte hevcType = (byte)((nalHeader >> 1) & 0x3F);
-                        if (hevcType is >= 16 and <= 21)
-                            return true;
-                    }
+                    continue;
                 }
+
+                int nalStart;
+                if (frameData[i + 2] == 0x01)
+                {
+                    nalStart = i + 3;
+                }
+                else if (i + 4 <= frameData.Length && frameData[i + 2] == 0x00 && frameData[i + 3] == 0x01)
+                {
+                    nalStart = i + 4;
+                }
+                else
+                {
+                    continue;
+                }
+
+                if (nalStart >= frameData.Length)
+                {
+                    return false;
+                }
+
+                byte nalHeader = frameData[nalStart];
+                if (isHevc)
+                {
+                    // H.265: IRAP（BLA/IDR/CRA = 16..21），PS5 常用 CRA(21) 作随机接入点
+                    byte hevcType = (byte)((nalHeader >> 1) & 0x3F);
+                    if (hevcType is >= 16 and <= 21)
+                        return true;
+                }
+                else
+                {
+                    // H.264: NAL type 5 = IDR
+                    byte h264Type = (byte)(nalHeader & 0x1F);
+                    if (h264Type == 5)
+                        return true;
+                }
+
+                i = nalStart;
             }
 
             return false;
