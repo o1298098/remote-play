@@ -61,6 +61,12 @@ export interface SessionDisconnectedPayload {
   timestamp?: string
 }
 
+export interface UpstreamStreamStatsPayload {
+  upstreamLossPct?: number | null
+  upstreamLostPackets?: number | null
+  serverDroppedFrames?: number | null
+}
+
 export class StreamingHubService {
   private connection: signalR.HubConnection | null = null
   private connectingPromise: Promise<signalR.HubConnection> | null = null
@@ -72,6 +78,8 @@ export class StreamingHubService {
   public onIceRestartFailed?: (reason: string) => void
   /** PS5 / 主机端会话断开（串流页应据此退出） */
   public onSessionDisconnected?: (payload: SessionDisconnectedPayload) => void
+  /** 后端回推的 PS5→后端上游丢包与服务端发送统计 */
+  public onUpstreamStats?: (payload: UpstreamStreamStatsPayload) => void
 
   private ensureConnection(): Promise<signalR.HubConnection> {
     if (this.connection && this.connection.state === signalR.HubConnectionState.Connected) {
@@ -135,6 +143,10 @@ export class StreamingHubService {
     connection.on('SessionDisconnected', (payload: SessionDisconnectedPayload) => {
       console.warn('⚠️ 收到 SessionDisconnected:', payload)
       this.onSessionDisconnected?.(payload)
+    })
+
+    connection.on('UpstreamStats', (payload: UpstreamStreamStatsPayload) => {
+      this.onUpstreamStats?.(payload)
     })
 
     connection.on('Error', (message: string) => {

@@ -1906,6 +1906,9 @@ namespace RemotePlay.Services.Streaming.Core
             }
         }
         
+        public (double LossPct, ulong LostPackets, ulong ReceivedPackets)? GetRecentUpstreamLossStats() =>
+            _congestionControl?.GetRecentUpstreamStats();
+
         /// <summary>
         /// 发送 IDR 请求（请求 PS5 发送关键帧）
         /// ✅ 公共方法：允许外部（如 WebRTCReceiver）请求关键帧

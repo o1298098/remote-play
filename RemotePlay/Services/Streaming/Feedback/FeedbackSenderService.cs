@@ -358,6 +358,15 @@ namespace RemotePlay.Services.Streaming.Feedback
                             historyPacket.EventCount,
                             historyPacket.Payload);
 
+                        // 每个 History 后紧跟 State：只发 History 时，按下与松开之间若没有 State 到达，主机会吞掉这次按键
+                        await SendFeedbackStateAsync(currentStateCopy);
+                        lastStateSentMs = clock.ElapsedMilliseconds;
+                        stateCount++;
+                        lock (_stateLock)
+                        {
+                            _previousState.CopyFrom(currentStateCopy);
+                        }
+
                         if (!isTailResend)
                         {
                             historyCount++;

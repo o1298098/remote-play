@@ -36,7 +36,11 @@ namespace RemotePlay.Services.Streaming
         
         private double _packetLossMax = DEFAULT_PACKET_LOSS_MAX; // 上报丢包率上限
         private double _packetLoss = 0; // 当前丢失率
-        
+        private readonly object _recentWindowLock = new();
+        private readonly (ulong Received, ulong Lost)[] _recentWindows = new (ulong, ulong)[10]; // 最近 10 × 200ms = 2s
+        private int _recentWindowCursor;
+        private int _recentWindowCount;
+
         private bool _isRunning = false;
         
         #endregion
@@ -109,6 +113,27 @@ namespace RemotePlay.Services.Streaming
             _isRunning = false;
         }
         
+        /// <summary>
+        /// 获取最近约 2 秒（10 个 200ms 窗口）PS5→后端上游收包与丢包统计
+        /// </summary>
+        public (double LossPct, ulong LostPackets, ulong ReceivedPackets) GetRecentUpstreamStats()
+        {
+            ulong recvSum = 0;
+            ulong lostSum = 0;
+            lock (_recentWindowLock)
+            {
+                for (int i = 0; i < _recentWindowCount; i++)
+                {
+                    recvSum += _recentWindows[i].Received;
+                    lostSum += _recentWindows[i].Lost;
+                }
+            }
+
+            ulong total = recvSum + lostSum;
+            double pct = total > 0 ? (double)lostSum * 100.0 / total : 0.0;
+            return (pct, lostSum, recvSum);
+        }
+
         public void Dispose()
         {
             // 使用超时机制，避免 Dispose 阻塞太久
@@ -171,6 +196,15 @@ namespace RemotePlay.Services.Streaming
                     // 计算丢失率
                     ulong total = received + lost;
                     _packetLoss = total > 0 ? (double)lost / total : 0;
+                    lock (_recentWindowLock)
+                    {
+                        _recentWindows[_recentWindowCursor] = (received, lost);
+                        _recentWindowCursor = (_recentWindowCursor + 1) % _recentWindows.Length;
+                        if (_recentWindowCount < _recentWindows.Length)
+                        {
+                            _recentWindowCount++;
+                        }
+                    }
                     
                     // 周期统计仅 Debug；有可感知丢包时升到 Information
                     if (total > 0)

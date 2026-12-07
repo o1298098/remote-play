@@ -149,6 +149,9 @@ export function useStreamingConnection({
   const pendingVideoSwapRef = useRef<Promise<void> | null>(null)
   const keyboardCleanupRef = useRef<(() => void) | null>(null)
   const gamepadEnabledRef = useRef<boolean>(false)
+  /** 手柄按键：期望状态 vs 已成功发出的状态；断线期间发送失败的按键在重连后补发 */
+  const gamepadButtonDesiredRef = useRef<Map<string, boolean>>(new Map())
+  const gamepadButtonSentRef = useRef<Map<string, boolean>>(new Map())
   const isConnectedRef = useRef<boolean>(false)
   const hasAttemptedInitialConnectRef = useRef<boolean>(false)
   const rumbleSettingsRef = useRef<RumbleSettings>(getRumbleSettings())
@@ -178,16 +181,27 @@ export function useStreamingConnection({
     snapshotGamepadAxes,
     handleGamepadAxis,
     setPointerLock,
-    setMouseVelocity,
+    addMouseDelta,
     setKeyboardLeftStick,
     setTriggerPressure,
+    isPointerLocked,
     reset: resetStickInput,
   } = useStickInputState()
+
+  /** 摇杆发送循环的单次发送；静止后第一下鼠标移动立即调用，后续走 8ms 周期，避免高频原事件刷爆 WebSocket */
+  const stickSendNowRef = useRef<(() => void) | null>(null)
+
+  const handleMouseRightStickMove = useCallback((deltaX: number, deltaY: number) => {
+    const wasIdle = addMouseDelta(deltaX, deltaY)
+    if (wasIdle) {
+      stickSendNowRef.current?.()
+    }
+  }, [addMouseDelta])
 
   const { setup: setupMouseRightStick, tearDown: tearDownMouseRightStick } = useMouseRightStick({
     videoRef,
     onPointerLockChange: setPointerLock,
-    onMouseMove: setMouseVelocity,
+    onMouseMove: handleMouseRightStickMove,
   })
 
   useEffect(() => {
@@ -236,6 +250,10 @@ export function useStreamingConnection({
   const videoWaitingRef = useRef(false)
   const frameCountHistoryRef = useRef<FrameCountDataPoint[]>([])
   const streamingStartTimeRef = useRef<number | null>(null)
+  const upstreamStatsRef = useRef<{ lossPct: number | null; lostPackets: number | null }>({
+    lossPct: null,
+    lostPackets: null,
+  })
   const webrtcSessionIdRef = useRef<string | null>(null)
   const isStreamBoundRef = useRef<boolean>(false)
   const hasVideoTrackRef = useRef<boolean>(false)
@@ -699,6 +717,7 @@ export function useStreamingConnection({
       clearInterval(stickIntervalRef.current)
       stickIntervalRef.current = null
     }
+    stickSendNowRef.current = null
     stickProcessingActiveRef.current = false
     resetStickInput()
     lastSentRef.current = { leftX: 0, leftY: 0, rightX: 0, rightY: 0, l2: 0, r2: 0, timestamp: 0 }
@@ -937,6 +956,8 @@ export function useStreamingConnection({
           frameCountHistory: [...frameCountHistoryRef.current],
           packetLossPct: prev?.packetLossPct ?? null,
           packetsLostDelta: prev?.packetsLostDelta ?? null,
+          upstreamLossPct: upstreamStatsRef.current.lossPct,
+          upstreamLostPackets: upstreamStatsRef.current.lostPackets,
           nackCountDelta: prev?.nackCountDelta ?? null,
           pliCountDelta: prev?.pliCountDelta ?? null,
           freezeCountDelta: prev?.freezeCountDelta ?? null,
@@ -1026,6 +1047,8 @@ export function useStreamingConnection({
         frameCountHistory: [...frameCountHistoryRef.current],
         packetLossPct,
         packetsLostDelta,
+        upstreamLossPct: upstreamStatsRef.current.lossPct,
+        upstreamLostPackets: upstreamStatsRef.current.lostPackets,
         nackCountDelta,
         pliCountDelta,
         freezeCountDelta,
@@ -1306,12 +1329,11 @@ export function useStreamingConnection({
         return
       }
 
-      // 检查是否有虚拟摇杆激活（即使没有实体手柄，虚拟摇杆也应该能工作）
-      // 使用全局虚拟摇杆状态
+      // 检查是否有虚拟摇杆激活或鼠标已锁定（即使没有实体手柄，虚拟摇杆/键鼠也应该能工作）
       const hasVirtualJoystickActive = virtualJoystickActiveState.left || virtualJoystickActiveState.right
+      const hasPointerLocked = isPointerLocked()
       
-      // 如果没有实体手柄启用，且没有虚拟摇杆激活，则不发送
-      if ((!gamepadEnabledRef.current || !isGamepadEnabled) && !hasVirtualJoystickActive) {
+      if ((!gamepadEnabledRef.current || !isGamepadEnabled) && !hasVirtualJoystickActive && !hasPointerLocked) {
         return
       }
 
@@ -1349,9 +1371,37 @@ export function useStreamingConnection({
     }
 
     sendLatest()
+    stickSendNowRef.current = sendLatest
     // 使用统一的发送间隔（8ms），移动端和PC端对齐
     stickIntervalRef.current = window.setInterval(sendLatest, SEND_INTERVAL_MS)
-  }, [getNormalizedState, isGamepadEnabled])
+  }, [getNormalizedState, isGamepadEnabled, isPointerLocked])
+
+  /**
+   * 把某个按键推向"期望状态"。sendButton 只在 SignalR 断线时失败，此时保留 desired≠sent，重连后由定时器补发。
+   * 服务端 SetButton 幂等，重复发送无副作用。
+   */
+  const flushGamepadButton = useCallback((name: string) => {
+    const desired = gamepadButtonDesiredRef.current.get(name) ?? false
+    const sent = gamepadButtonSentRef.current.get(name) ?? false
+    if (desired === sent) return
+
+    controllerService
+      .sendButton(name, desired ? 'press' : 'release')
+      .then(() => {
+        gamepadButtonSentRef.current.set(name, desired)
+      })
+      .catch(() => {
+        // 保留 desired≠sent，由补发定时器重试
+      })
+  }, [])
+
+  const setGamepadButton = useCallback(
+    (name: string, pressed: boolean) => {
+      gamepadButtonDesiredRef.current.set(name, pressed)
+      flushGamepadButton(name)
+    },
+    [flushGamepadButton]
+  )
 
   const handleGamepadInput = useCallback(
     async (event: GamepadInputEvent) => {
@@ -1374,13 +1424,8 @@ export function useStreamingConnection({
           } else if (buttonIndex === GamepadButton.RightTrigger) {
             setTriggerPressure('r2', buttonState.value ?? 0)
           } else if (psButtonName && psButtonName !== 'l2' && psButtonName !== 'r2') {
-            const action = isPressed ? 'press' : 'release'
-            // 不等待 sendButton 完成，避免阻塞其他按键处理
-            controllerService.sendButton(psButtonName, action).catch((error) => {
-              if (error?.message && !error.message.includes('connection') && !error.message.includes('closed')) {
-                console.error('❌ 发送手柄按键失败:', error)
-              }
-            })
+            // 不等待发送完成；失败由期望/已发送状态对账后自动补发
+            setGamepadButton(psButtonName, isPressed)
           } else if (buttonIndex >= 12 && buttonIndex <= 15) {
             const dpadMap: Record<number, string> = {
               12: 'up',
@@ -1390,14 +1435,7 @@ export function useStreamingConnection({
             }
             const dpadButton = dpadMap[buttonIndex]
             if (dpadButton) {
-              const action = isPressed ? 'press' : 'release'
-              // 不等待 sendButton 完成，避免阻塞其他按键处理
-              controllerService.sendButton(dpadButton, action).catch((error) => {
-                // 只记录非连接相关的错误
-                if (error?.message && !error.message.includes('connection') && !error.message.includes('closed')) {
-                  console.error('❌ 发送手柄按键失败:', error)
-                }
-              })
+              setGamepadButton(dpadButton, isPressed)
             }
           }
         }
@@ -1439,12 +1477,14 @@ export function useStreamingConnection({
         console.error('❌ 手柄输入处理失败:', error)
       }
     },
-    [getNormalizedState, isGamepadEnabled, setTriggerPressure]
+    [getNormalizedState, isGamepadEnabled, setTriggerPressure, setGamepadButton]
   )
 
   const disconnect = useCallback(() => {
     stopStickProcessing()
     gamepadEnabledRef.current = false
+    gamepadButtonDesiredRef.current.clear()
+    gamepadButtonSentRef.current.clear()
     tearDownMouseRightStick()
 
     isStreamBoundRef.current = false
@@ -1506,6 +1546,7 @@ export function useStreamingConnection({
     previousStatsRef.current = null
     frameCountHistoryRef.current = []
     streamingStartTimeRef.current = null
+    upstreamStatsRef.current = { lossPct: null, lostPackets: null }
     setConnectionStats(null)
 
     lowLatencyPresenterRef.current?.stop()
@@ -2136,6 +2177,10 @@ export function useStreamingConnection({
                   }
 
                   lowLatencyPresenterRef.current = presenter
+                  // Canvas 呈现时 <video> 不会触发 playing，这里补记串流开始时间
+                  if (streamingStartTimeRef.current === null) {
+                    streamingStartTimeRef.current = Date.now()
+                  }
                   video.style.opacity = '0'
                   video.style.pointerEvents = 'none'
                   if (useInlineAudioOnVideo && audioTracks.length > 0) {
@@ -3145,6 +3190,37 @@ export function useStreamingConnection({
   // 这样可以确保即使 gamepadEnabledRef 变化，事件监听器也会更新
   useGamepadInput(handleGamepadInput, true)
 
+  // 手柄按键补发与防卡键：
+  // 1) 断线期间发送失败的按键（期望状态 ≠ 已发送状态）在重连后补发；
+  // 2) 页面隐藏时 rAF 轮询停止，期间的松开边沿会丢，先松开所有按键避免主机卡键。
+  useEffect(() => {
+    if (!isConnected) {
+      return
+    }
+
+    const retryPending = () => {
+      gamepadButtonDesiredRef.current.forEach((_desired, name) => {
+        flushGamepadButton(name)
+      })
+    }
+
+    const onVisibility = () => {
+      if (!document.hidden) return
+      gamepadButtonDesiredRef.current.forEach((_desired, name) => {
+        gamepadButtonDesiredRef.current.set(name, false)
+      })
+      retryPending()
+    }
+
+    const timer = window.setInterval(retryPending, 200)
+    document.addEventListener('visibilitychange', onVisibility)
+
+    return () => {
+      window.clearInterval(timer)
+      document.removeEventListener('visibilitychange', onVisibility)
+    }
+  }, [isConnected, flushGamepadButton])
+
   useEffect(() => {
     webrtcSessionIdRef.current = webrtcSessionId
   }, [webrtcSessionId])
@@ -3417,8 +3493,17 @@ export function useStreamingConnection({
       onConnectionError?.(reason)
     }
 
+    streamingHubService.onUpstreamStats = (payload) => {
+      upstreamStatsRef.current = {
+        lossPct: typeof payload?.upstreamLossPct === 'number' ? payload.upstreamLossPct : null,
+        lostPackets:
+          typeof payload?.upstreamLostPackets === 'number' ? payload.upstreamLostPackets : null,
+      }
+    }
+
     return () => {
       streamingHubService.onSessionDisconnected = undefined
+      streamingHubService.onUpstreamStats = undefined
     }
   }, [onConnectionError, t])
 

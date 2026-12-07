@@ -113,8 +113,34 @@ export function StreamingStatsOverlay({ stats }: StreamingStatsOverlayProps) {
           <span>{formatFps(t, stats?.presentFps ?? null)}</span>
         </div>
         <div className="flex items-center justify-between">
-          <span className="text-white/60">Loss</span>
-          <span>
+          <span className="text-white/60">PS5 Loss</span>
+          <span
+            className={
+              (stats?.upstreamLossPct ?? 0) >= 5
+                ? 'font-medium text-red-400'
+                : (stats?.upstreamLossPct ?? 0) >= 1
+                  ? 'text-amber-300'
+                  : undefined
+            }
+          >
+            {stats?.upstreamLossPct == null
+              ? '--'
+              : stats.upstreamLostPackets && stats.upstreamLostPackets > 0
+                ? `${stats.upstreamLossPct.toFixed(1)}% (${stats.upstreamLostPackets})`
+                : `${stats.upstreamLossPct.toFixed(1)}%`}
+          </span>
+        </div>
+        <div className="flex items-center justify-between">
+          <span className="text-white/60">WebRTC Loss</span>
+          <span
+            className={
+              (stats?.packetLossPct ?? 0) >= 5
+                ? 'font-medium text-red-400'
+                : (stats?.packetLossPct ?? 0) >= 1
+                  ? 'text-amber-300'
+                  : undefined
+            }
+          >
             {stats?.packetLossPct == null ? '--' : `${stats.packetLossPct.toFixed(1)}%`}
           </span>
         </div>

@@ -14,8 +14,8 @@ namespace RemotePlay.Services.Streaming.Receiver.Video
     /// </summary>
     internal sealed class VideoPipeline : IDisposable
     {
-        // deadline-first：组帧后仅保留 1–3 帧，避免积压成秒级延迟
-        private const int QUEUE_CAPACITY = 3;
+        // 留出瞬时抖动余量，且用 Wait 禁止 DropOldest 静默吞掉中间 P 帧破坏 HEVC 参考链
+        private const int QUEUE_CAPACITY = 16;
         private static readonly TimeSpan SlowSendThreshold = TimeSpan.FromMilliseconds(50);
         private static readonly TimeSpan HighQueueAgeThreshold = TimeSpan.FromMilliseconds(40);
         private const uint VIDEO_CLOCK_RATE = 90000;
@@ -86,7 +86,7 @@ namespace RemotePlay.Services.Streaming.Receiver.Video
 
             _channel = Channel.CreateBounded<VideoFrame>(new BoundedChannelOptions(QUEUE_CAPACITY)
             {
-                FullMode = BoundedChannelFullMode.DropOldest,
+                FullMode = BoundedChannelFullMode.Wait,
                 SingleReader = true,
                 SingleWriter = true
             });
@@ -290,13 +290,13 @@ namespace RemotePlay.Services.Streaming.Receiver.Video
                             : 0;
                         int queueDepth = _channel.Reader.Count;
 
-                        // 超时丢弃过期 P 帧；连续多次才进 wait-IDR，避免单次发送尖峰就把整路冻住
+                        // 超时丢弃过期 P 帧；HEVC 丢任意 P 帧都会断参考链楔死，必须立即进 wait-IDR
                         const double deadlineMs = 150;
                         if (queueAgeMs > deadlineMs && !frame.IsIdr)
                         {
                             Interlocked.Increment(ref _droppedCount);
                             _consecutiveDeadlineDrops++;
-                            if (_consecutiveDeadlineDrops >= 3)
+                            if (_isHevc || _consecutiveDeadlineDrops >= 3)
                             {
                                 EnterWaitForIdr("frame-deadline-exceeded");
                                 _consecutiveDeadlineDrops = 0;
@@ -325,7 +325,7 @@ namespace RemotePlay.Services.Streaming.Receiver.Video
 
                         if (_packetizer != null)
                         {
-                            _packetizer.SendFrame(frame.Data, duration);
+                            _packetizer.SendFrame(frame.Data, duration, frame.IsIdr);
                         }
                         else
                         {
@@ -406,8 +406,13 @@ namespace RemotePlay.Services.Streaming.Receiver.Video
             }
 
             double waitSec = (-budget) * 8.0 / bitrate;
-            // 单次 pacing 等待过长会拖垮 60fps 发送环；宁可略突发也不要堆队列
-            int waitMs = (int)Math.Clamp(waitSec * 1000.0, 1, 8);
+            double rawWaitMs = waitSec * 1000.0;
+            // Windows 默认定时器粒度约 15.6ms，微小透支直接发送，避免 Task.Delay(1) 反而阻塞一整帧
+            if (rawWaitMs < 12.0)
+            {
+                return;
+            }
+            int waitMs = (int)Math.Clamp(rawWaitMs, 12, 16);
             await Task.Delay(waitMs, ct);
             Interlocked.Exchange(ref _pacingBudgetBytes, 0);
         }

@@ -1,10 +1,10 @@
 import { useCallback, useRef } from 'react'
-import { MOUSE_SENSITIVITY, getTimestamp, clamp } from './constants'
 
 interface UseMouseRightStickOptions {
   videoRef: React.RefObject<HTMLVideoElement>
   onPointerLockChange: (isLocked: boolean) => void
-  onMouseMove: (x: number, y: number, timestamp: number) => void
+  /** 参数为本次鼠标移动的像素位移 */
+  onMouseMove: (deltaX: number, deltaY: number) => void
 }
 
 export const useMouseRightStick = ({ videoRef, onPointerLockChange, onMouseMove }: UseMouseRightStickOptions) => {
@@ -27,25 +27,44 @@ export const useMouseRightStick = ({ videoRef, onPointerLockChange, onMouseMove 
       return
     }
 
+    // Canvas 低延迟呈现开启时 <video> 为 pointer-events: none，需绑定在外层容器上才能收到点击并锁定指针
+    const lockTarget: HTMLElement = videoElement.parentElement ?? videoElement
+    const supportsRawUpdate = typeof window !== 'undefined' && 'onpointerrawupdate' in window
+
     const handleMouseDown = (event: MouseEvent) => {
-      if (event.button === 0) {
-        event.preventDefault()
-        videoElement.focus?.()
-        if (document.pointerLockElement !== videoElement) {
-          videoElement.requestPointerLock?.()
+      if (event.button !== 0) return
+      // 不拦截容器内按钮（如未连接时的"开始"按钮）的点击
+      if ((event.target as HTMLElement | null)?.closest('button')) return
+
+      event.preventDefault()
+      lockTarget.focus?.()
+      if (document.pointerLockElement !== lockTarget) {
+        const request = lockTarget.requestPointerLock as unknown as
+          | ((options?: { unadjustedMovement?: boolean }) => Promise<void> | void)
+          | undefined
+        try {
+          const result = request?.call(lockTarget, { unadjustedMovement: true })
+          if (result && typeof (result as Promise<void>).catch === 'function') {
+            ;(result as Promise<void>).catch(() => {
+              if (document.pointerLockElement !== lockTarget) {
+                lockTarget.requestPointerLock?.()
+              }
+            })
+          }
+        } catch {
+          lockTarget.requestPointerLock?.()
         }
       }
     }
 
     const handleContextMenu = (event: MouseEvent) => {
-      if (document.pointerLockElement === videoElement) {
+      if (document.pointerLockElement === lockTarget) {
         event.preventDefault()
       }
     }
 
     const handlePointerLockChange = () => {
-      const isLocked = document.pointerLockElement === videoElement
-      onPointerLockChange(isLocked)
+      onPointerLockChange(document.pointerLockElement === lockTarget)
     }
 
     const handlePointerLockError = (event: Event) => {
@@ -53,41 +72,42 @@ export const useMouseRightStick = ({ videoRef, onPointerLockChange, onMouseMove 
       onPointerLockChange(false)
     }
 
-    const handleMouseMove = (event: MouseEvent) => {
-      if (document.pointerLockElement !== videoElement) {
+    const handlePointerDelta = (event: MouseEvent | PointerEvent) => {
+      if (document.pointerLockElement !== lockTarget) {
         return
       }
-
-      const now = getTimestamp()
-      const nextX = clamp(event.movementX * MOUSE_SENSITIVITY)
-      const nextY = clamp(event.movementY * MOUSE_SENSITIVITY)
-      onMouseMove(nextX, nextY, now)
+      if (event.movementX === 0 && event.movementY === 0) {
+        return
+      }
+      onMouseMove(event.movementX, event.movementY)
     }
 
     const handleWindowBlur = () => {
-      if (document.pointerLockElement === videoElement) {
+      if (document.pointerLockElement === lockTarget) {
         document.exitPointerLock?.()
       } else {
         onPointerLockChange(false)
       }
     }
 
-    videoElement.addEventListener('mousedown', handleMouseDown)
-    videoElement.addEventListener('contextmenu', handleContextMenu)
+    lockTarget.addEventListener('mousedown', handleMouseDown)
+    lockTarget.addEventListener('contextmenu', handleContextMenu)
     document.addEventListener('pointerlockchange', handlePointerLockChange)
     document.addEventListener('pointerlockerror', handlePointerLockError)
-    document.addEventListener('mousemove', handleMouseMove)
+    // pointerrawupdate 在硬件回报到达时立即触发，比等帧同步的 mousemove 少 8~16ms 延迟
+    const moveEventName = supportsRawUpdate ? 'pointerrawupdate' : 'mousemove'
+    document.addEventListener(moveEventName, handlePointerDelta as EventListener)
     window.addEventListener('blur', handleWindowBlur)
 
     cleanupRef.current = () => {
-      videoElement.removeEventListener('mousedown', handleMouseDown)
-      videoElement.removeEventListener('contextmenu', handleContextMenu)
+      lockTarget.removeEventListener('mousedown', handleMouseDown)
+      lockTarget.removeEventListener('contextmenu', handleContextMenu)
       document.removeEventListener('pointerlockchange', handlePointerLockChange)
       document.removeEventListener('pointerlockerror', handlePointerLockError)
-      document.removeEventListener('mousemove', handleMouseMove)
+      document.removeEventListener(moveEventName, handlePointerDelta as EventListener)
       window.removeEventListener('blur', handleWindowBlur)
 
-      if (document.pointerLockElement === videoElement) {
+      if (document.pointerLockElement === lockTarget) {
         document.exitPointerLock?.()
       }
 
@@ -103,4 +123,3 @@ export const useMouseRightStick = ({ videoRef, onPointerLockChange, onMouseMove 
     tearDown,
   }
 }
-

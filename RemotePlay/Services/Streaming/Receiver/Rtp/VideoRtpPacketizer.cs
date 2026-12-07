@@ -42,18 +42,58 @@ namespace RemotePlay.Services.Streaming.Receiver.Rtp
             _timestamp = (uint)Random.Shared.Next(0, int.MaxValue);
         }
 
+        private bool _sentParameterSets;
+
         public void SetPayloadType(int payloadType) => _payloadType = payloadType;
 
         public void SetRtxPayloadType(int? rtxPayloadType) => _rtxPayloadType = rtxPayloadType;
 
-        public void SetCodec(bool isHevc) => _isHevc = isHevc;
+        public void SetCodec(bool isHevc)
+        {
+            if (_isHevc != isHevc)
+            {
+                _isHevc = isHevc;
+                _sentParameterSets = false;
+            }
+        }
 
-        public int SendFrame(ReadOnlySpan<byte> annexB, uint durationRtpTicks)
+        public int SendFrame(ReadOnlySpan<byte> annexB, uint durationRtpTicks, bool isIdr = false)
         {
             var nals = ExtractNals(annexB);
             if (nals.Count == 0)
             {
                 return 0;
+            }
+
+            // HEVC P 帧不再每帧重复附带带内 VPS/SPS/PPS，避免 Chromium/D3D11 硬解在高频重激活参数集时楔死
+            bool includeParamSets = !_isHevc || isIdr || !_sentParameterSets;
+            if (!includeParamSets)
+            {
+                bool hasNonParamNal = false;
+                for (int i = 0; i < nals.Count; i++)
+                {
+                    if (!IsHevcParameterSetNal(nals[i]))
+                    {
+                        hasNonParamNal = true;
+                        break;
+                    }
+                }
+
+                if (hasNonParamNal)
+                {
+                    nals.RemoveAll(IsHevcParameterSetNal);
+                }
+            }
+            else if (_isHevc)
+            {
+                for (int i = 0; i < nals.Count; i++)
+                {
+                    if (IsHevcParameterSetNal(nals[i]))
+                    {
+                        _sentParameterSets = true;
+                        break;
+                    }
+                }
             }
 
             int sent = 0;
@@ -65,6 +105,16 @@ namespace RemotePlay.Services.Streaming.Receiver.Rtp
 
             _timestamp += durationRtpTicks == 0 ? 90000u / 60u : durationRtpTicks;
             return sent;
+        }
+
+        private static bool IsHevcParameterSetNal(byte[] nal)
+        {
+            if (nal.Length < 2)
+            {
+                return false;
+            }
+            int nalType = (nal[0] >> 1) & 0x3F;
+            return nalType is 32 or 33 or 34; // VPS / SPS / PPS
         }
 
         public bool TryRetransmit(ushort originalSequence)
@@ -255,6 +305,13 @@ namespace RemotePlay.Services.Streaming.Receiver.Rtp
                     search++;
                 }
 
+                int nextStartCode = nalEnd;
+                // 剥离 Annex B trailing_zero_8bits 以及 HeaderWithPadding 混入的 64 字节 0 填充（RFC 7798 §1.1.4）
+                while (nalEnd > nalStart && data[nalEnd - 1] == 0)
+                {
+                    nalEnd--;
+                }
+
                 if (nalEnd > nalStart)
                 {
                     var nal = data.Slice(nalStart, nalEnd - nalStart).ToArray();
@@ -264,7 +321,7 @@ namespace RemotePlay.Services.Streaming.Receiver.Rtp
                     }
                 }
 
-                i = nalEnd;
+                i = nextStartCode;
             }
 
             if (nals.Count == 0 && data.Length > 0)

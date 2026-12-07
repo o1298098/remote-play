@@ -928,6 +928,9 @@ namespace RemotePlay.Services.Streaming.Receiver
 
         public void EnterWaitForIdr() => EnterWaitForIdr(requestKeyframe: true);
 
+        public (long sent, long failed, long dropped, int queueSize) GetVideoSendStats() =>
+            _videoPipeline?.GetStats() ?? (0, 0, 0, 0);
+
         /// <param name="requestKeyframe">
         /// false：只挡下游 P 帧（上层已发/将发 IDRREQUEST），避免 OnKeyframeRequested 回调递归。
         /// </param>

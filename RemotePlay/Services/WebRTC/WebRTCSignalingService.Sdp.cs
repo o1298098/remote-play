@@ -10,8 +10,10 @@ namespace RemotePlay.Services.WebRTC
     public partial class WebRTCSignalingService
     {
         /// <summary>
-        /// 仅剥离会冲突的 SDP 行；不注入 rtx/fmtp/rtcp-fb，避免与 SIPSorcery localDescription 漂移导致 VideoIncompatible。
-        /// NACK/TWCC 由 MediaStreamTrack / header extension 声明；H264 fmtp 写在 format 构造参数里。
+        /// 优化 Offer SDP：
+        /// 1) 音视频轨写入独立 a=msid，避免浏览器按默认流做 A/V 同步抬高视频缓冲；
+        /// 2) 为 H264 补齐 generic NACK / PLI / FIR（SIPSorcery 只输出 transport-cc，不输出 nack/pli）；
+        /// 3) 不新增 rtx 负载类型，避免与 SIPSorcery localDescription 的 MediaFormats 不一致导致 VideoIncompatible。
         /// </summary>
         private string OptimizeSdpForLowLatency(string sdp)
         {
@@ -21,7 +23,23 @@ namespace RemotePlay.Services.WebRTC
                     return sdp;
 
                 var lines = sdp.Split(new[] { "\r\n", "\n" }, StringSplitOptions.None);
-                var optimizedLines = new List<string>(lines.Length + 2);
+                var existingVideoFb = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                bool scanInVideo = false;
+                foreach (var raw in lines)
+                {
+                    var trimmed = raw.Trim();
+                    if (trimmed.StartsWith("m=", StringComparison.Ordinal))
+                    {
+                        scanInVideo = trimmed.StartsWith("m=video ", StringComparison.Ordinal);
+                        continue;
+                    }
+                    if (scanInVideo && trimmed.StartsWith("a=rtcp-fb:", StringComparison.OrdinalIgnoreCase))
+                    {
+                        existingVideoFb.Add(trimmed);
+                    }
+                }
+
+                var optimizedLines = new List<string>(lines.Length + 8);
                 string? mediaKind = null;
                 bool msidPending = false;
 
@@ -61,6 +79,22 @@ namespace RemotePlay.Services.WebRTC
                         optimizedLines.Add(BuildIndependentMsidLine(mediaKind));
                         msidPending = false;
                     }
+
+                    if (mediaKind == "video" && TryExtractVideoPayloadType(line, out var pt, out var isHevc))
+                    {
+                        // H264 补齐 nack + pli + fir；HEVC 仅补 generic nack（单包重传避免 Chrome 缺包楔死，
+                        // 同时不加 pli/fir 以免触发 Safari HEVC 的 PLI 风暴）
+                        var feedbackItems = isHevc
+                            ? new[] { $"a=rtcp-fb:{pt} nack" }
+                            : new[] { $"a=rtcp-fb:{pt} nack", $"a=rtcp-fb:{pt} nack pli", $"a=rtcp-fb:{pt} ccm fir" };
+                        foreach (var fb in feedbackItems)
+                        {
+                            if (existingVideoFb.Add(fb))
+                            {
+                                optimizedLines.Add(fb);
+                            }
+                        }
+                    }
                 }
                 FlushPendingMsid();
 
@@ -78,6 +112,35 @@ namespace RemotePlay.Services.WebRTC
                 _logger.LogWarning(ex, "⚠️ SDP optimization failed, using original SDP");
                 return sdp;
             }
+        }
+
+        private static bool TryExtractVideoPayloadType(string line, out string payloadType, out bool isHevc)
+        {
+            payloadType = string.Empty;
+            isHevc = false;
+            if (!line.StartsWith("a=rtpmap:", StringComparison.OrdinalIgnoreCase))
+                return false;
+
+            var parts = line.Substring("a=rtpmap:".Length).Split(' ', 2, StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length < 2)
+                return false;
+
+            var codec = parts[1].Split('/')[0];
+            if (codec.Equals("H264", StringComparison.OrdinalIgnoreCase))
+            {
+                payloadType = parts[0];
+                return true;
+            }
+
+            if (codec.Equals("H265", StringComparison.OrdinalIgnoreCase) ||
+                codec.Equals("HEVC", StringComparison.OrdinalIgnoreCase))
+            {
+                payloadType = parts[0];
+                isHevc = true;
+                return true;
+            }
+
+            return false;
         }
 
         /// <summary>
