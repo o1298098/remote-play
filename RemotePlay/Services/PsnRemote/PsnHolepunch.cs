@@ -117,8 +117,10 @@ namespace RemotePlay.Services.PsnRemote
         private const int MaxExtraCandidates = 3;
         private const int MaxResendTries = 20;
 
-        private static readonly TimeSpan OfferTimeout = TimeSpan.FromSeconds(30);
-        private static readonly TimeSpan MessageTimeout = TimeSpan.FromSeconds(30);
+        private static readonly TimeSpan OfferTimeout = TimeSpan.FromSeconds(60);
+        private static readonly TimeSpan MessageTimeout = TimeSpan.FromSeconds(60);
+        // Console ACCEPT can lag after wake/join or on slow networks; keep this longer than the OFFER wait
+        private static readonly TimeSpan AcceptTimeout = TimeSpan.FromSeconds(90);
 
         private static readonly JsonSerializerOptions JsonOptions = new()
         {
@@ -226,7 +228,7 @@ namespace RemotePlay.Services.PsnRemote
                 await _client.SendSessionMessageAsync(_duid, _platform, "ACCEPT", acceptReqId, 0, acceptJson, ct);
 
                 var consoleAccept = await _client.WaitForSessionMessageAsync(
-                    m => m.Action == "ACCEPT", MessageTimeout, "console ACCEPT signal", ct);
+                    m => m.Action == "ACCEPT", AcceptTimeout, "console ACCEPT signal", ct);
                 await _client.SendSessionMessageAsync(_duid, _platform, "RESULT", consoleAccept.ReqId, 0, "{}", ct);
 
                 // 6. The console may keep probing for a while; answer all of those
