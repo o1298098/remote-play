@@ -245,8 +245,12 @@ builder.Services.AddSingleton<RemotePlay.Contracts.Services.IControllerService, 
 builder.Services.AddScoped<RemotePlay.Contracts.Services.IDeviceSettingsService, RemotePlay.Services.Device.DeviceSettingsService>();
 
 // 注册Profile相关服务
-builder.Services.AddScoped<RemotePlay.Contracts.Services.IOAuthService, RemotePlay.Services.Auth.OAuthService>();
+builder.Services.AddScoped<RemotePlay.Contracts.Services.IPsnAuthService, RemotePlay.Services.Auth.PsnAuthService>();
 builder.Services.AddScoped<RemotePlay.Contracts.Services.IProfileService, RemotePlay.Services.Profile.ProfileService>();
+builder.Services.AddSingleton<RemotePlay.Services.Security.ITokenProtector, RemotePlay.Services.Security.AesGcmTokenProtector>();
+builder.Services.AddScoped<RemotePlay.Contracts.Services.IPsnRemoteService, RemotePlay.Services.RemotePlay.PsnRemoteService>();
+builder.Services.AddSingleton<RemotePlay.Services.PsnRemote.IPsnConnector, RemotePlay.Services.PsnRemote.PsnConnector>();
+builder.Services.AddScoped<RemotePlay.Services.PsnRemote.IPsnRemoteProbeService, RemotePlay.Services.PsnRemote.PsnRemoteProbeService>();
 
 // 注册认证服务
 builder.Services.AddScoped<RemotePlay.Contracts.Services.IAuthService, RemotePlay.Services.Auth.AuthService>();

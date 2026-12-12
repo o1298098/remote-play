@@ -102,7 +102,9 @@ namespace RemotePlay.Services.Device
 
                 // 获取所有已注册且有HostId的设备
                 var devices = await context.PSDevices
-                    .Where(d => !string.IsNullOrEmpty(d.HostId) && d.IsRegistered == true)
+                    // PSN remote devices are not on the local network, so their status can't be updated through LAN discovery
+                    .Where(d => !string.IsNullOrEmpty(d.HostId) && d.IsRegistered == true
+                                && d.ConnectionMode != Models.DB.PlayStation.DeviceConnectionModes.Psn)
                     .ToListAsync(cancellationToken);
 
                 if (devices.Count == 0)

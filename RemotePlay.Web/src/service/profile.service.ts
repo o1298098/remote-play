@@ -10,6 +10,8 @@ export interface UserProfile {
   name: string
   id: string
   credentials: string
+  /** 是否已获得异地串流所需的 PSN 令牌 */
+  remoteReady?: boolean
   hosts?: Array<{
     name: string
     type: string

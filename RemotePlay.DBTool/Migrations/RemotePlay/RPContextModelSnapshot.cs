@@ -23,6 +23,55 @@ namespace RemotePlay.DBTool.Migrations.RemotePlay
 
             NpgsqlModelBuilderExtensions.UseIdentityByDefaultColumns(modelBuilder);
 
+            modelBuilder.Entity("RemotePlay.Models.DB.Auth.PsnAccount", b =>
+                {
+                    b.Property<string>("Id")
+                        .HasMaxLength(50)
+                        .HasColumnType("character varying(50)")
+                        .HasColumnName("id");
+
+                    b.Property<string>("AccessToken")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("access_token");
+
+                    b.Property<DateTime>("CreatedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("created_at");
+
+                    b.Property<string>("PsnUsername")
+                        .IsRequired()
+                        .HasMaxLength(100)
+                        .HasColumnType("character varying(100)")
+                        .HasColumnName("psn_username");
+
+                    b.Property<string>("RefreshToken")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("refresh_token");
+
+                    b.Property<DateTime>("TokenExpiresAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("token_expires_at");
+
+                    b.Property<DateTime?>("UpdatedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("updated_at");
+
+                    b.Property<string>("UserId")
+                        .IsRequired()
+                        .HasMaxLength(50)
+                        .HasColumnType("character varying(50)")
+                        .HasColumnName("user_id");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("UserId", "PsnUsername")
+                        .IsUnique();
+
+                    b.ToTable("t_psn_account", (string)null);
+                });
+
             modelBuilder.Entity("RemotePlay.Models.DB.Auth.UserDevice", b =>
                 {
                     b.Property<string>("Id")
@@ -61,6 +110,11 @@ namespace RemotePlay.DBTool.Migrations.RemotePlay
                     b.Property<DateTime?>("LastUsedAt")
                         .HasColumnType("timestamp with time zone")
                         .HasColumnName("last_used_at");
+
+                    b.Property<string>("PsnUsername")
+                        .HasMaxLength(100)
+                        .HasColumnType("character varying(100)")
+                        .HasColumnName("psn_username");
 
                     b.Property<DateTime?>("UpdatedAt")
                         .HasColumnType("timestamp with time zone")
@@ -521,6 +575,11 @@ namespace RemotePlay.DBTool.Migrations.RemotePlay
                         .HasColumnType("text")
                         .HasColumnName("ap_bssid");
 
+                    b.Property<string>("ConnectionMode")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("connection_mode");
+
                     b.Property<string>("DiscoverProtocolVersion")
                         .HasColumnType("text")
                         .HasColumnName("discover_protocol_version");
@@ -562,6 +621,10 @@ namespace RemotePlay.DBTool.Migrations.RemotePlay
                     b.Property<string>("Notes")
                         .HasColumnType("text")
                         .HasColumnName("notes");
+
+                    b.Property<string>("PsnDuid")
+                        .HasColumnType("text")
+                        .HasColumnName("psn_duid");
 
                     b.Property<string>("RPKey")
                         .HasColumnType("text")
@@ -884,6 +947,17 @@ namespace RemotePlay.DBTool.Migrations.RemotePlay
                         .IsUnique();
 
                     b.ToTable("t_user", (string)null);
+                });
+
+            modelBuilder.Entity("RemotePlay.Models.DB.Auth.PsnAccount", b =>
+                {
+                    b.HasOne("RemotePlay.Models.DB.User", "User")
+                        .WithMany()
+                        .HasForeignKey("UserId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.Navigation("User");
                 });
 
             modelBuilder.Entity("RemotePlay.Models.DB.Auth.UserDevice", b =>

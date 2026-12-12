@@ -1,9 +1,15 @@
-﻿using Newtonsoft.Json.Linq;
+using Newtonsoft.Json.Linq;
 using System.ComponentModel.DataAnnotations;
 using System.ComponentModel.DataAnnotations.Schema;
 
 namespace RemotePlay.Models.DB.PlayStation
 {
+    public static class DeviceConnectionModes
+    {
+        public const string Lan = "LAN";
+        public const string Psn = "PSN";
+    }
+
     public class Device
     {
         [Key]
@@ -55,6 +61,14 @@ namespace RemotePlay.Models.DB.PlayStation
         public DateTime? LastSeenAt { get; set; }
         [Column("status")]
         public string? Status { get; set; }
+
+        /// <summary>Connection mode: LAN (local network) or PSN (PSN remote)</summary>
+        [Column("connection_mode")]
+        public string ConnectionMode { get; set; } = DeviceConnectionModes.Lan;
+
+        /// <summary>Console duid used for PSN remote connections (64-character hex); only set in PSN mode</summary>
+        [Column("psn_duid")]
+        public string? PsnDuid { get; set; }
 
     }
 }

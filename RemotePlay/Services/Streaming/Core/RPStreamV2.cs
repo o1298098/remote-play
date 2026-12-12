@@ -362,7 +362,8 @@ namespace RemotePlay.Services.Streaming.Core
             InitializeUdpClient();
 
             // 设置远程端点
-            _remoteEndPoint = new IPEndPoint(IPAddress.Parse(_host), _port);
+            _remoteEndPoint = _session.PsnDataSocket?.RemoteEndPoint as IPEndPoint
+                              ?? new IPEndPoint(IPAddress.Parse(_host), _port);
 
             // 启动接收循环
             _receiveLoopTask = Task.Run(ReceiveLoopAsync, _cancellationToken);
@@ -776,9 +777,18 @@ namespace RemotePlay.Services.Streaming.Core
         /// </summary>
         private void InitializeUdpClient()
         {
-            _udpClient = new UdpClient();
-            _udpClient.Client.ReceiveBufferSize = UDP_RECEIVE_BUFFER_SIZE;
-            _udpClient.Client.Bind(new IPEndPoint(IPAddress.Any, 0));
+            if (_session.PsnDataSocket != null)
+            {
+                // PSN remote: the data channel is already hole-punched and connected to the console, so take over this socket directly
+                _udpClient = new UdpClient { Client = _session.PsnDataSocket };
+                _udpClient.Client.ReceiveBufferSize = UDP_RECEIVE_BUFFER_SIZE;
+            }
+            else
+            {
+                _udpClient = new UdpClient();
+                _udpClient.Client.ReceiveBufferSize = UDP_RECEIVE_BUFFER_SIZE;
+                _udpClient.Client.Bind(new IPEndPoint(IPAddress.Any, 0));
+            }
             _udpClient.DontFragment = true;
 
             // Linux 会把该值截断到 net.core.rmem_max（并加倍返回），高码率时需要在宿主机调大

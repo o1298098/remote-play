@@ -55,18 +55,24 @@ export default function Devices() {
 
   // 将 UserDevice 转换为 Console 的辅助函数
   const mapUserDeviceToConsole = useCallback((device: UserDevice): ConsoleWithSettings => {
+    const hostId = device.hostId || ''
+    const isPsnRemote =
+      device.connectionMode === 'PSN' ||
+      (hostId.length === 64 && /^[0-9a-fA-F]+$/.test(hostId))
     return {
       id: device.deviceId,
       userDeviceId: device.userDeviceId,
       name: device.hostName,
       type: (device.hostType?.toUpperCase() === 'PS5' ? 'PS5' : 'PS4') as 'PS4' | 'PS5',
-      status: mapDeviceStatus(device.status),
+      // PSN remote devices cannot be probed beforehand; treat as available until connect/wake
+      status: isPsnRemote ? 'available' : mapDeviceStatus(device.status),
       statusText: device.status || 'Unknown',
       readyText: device.isRegistered ? 'Ready to play' : 'Not registered',
       ipAddress: device.ipAddress,
       macAddress: device.macAddress,
       hostId: device.hostId,
       isRegistered: device.isRegistered,
+      connectionMode: isPsnRemote ? 'PSN' : (device.connectionMode || 'LAN'),
       settings: device.settings,
     }
   }, [])

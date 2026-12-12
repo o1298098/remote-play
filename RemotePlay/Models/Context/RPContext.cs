@@ -16,6 +16,7 @@ namespace RemotePlay.Models.Context
         public virtual DbSet<Models.DB.PlayStation.DeviceConfig> DeviceConfigs { get; set; } = null!;
         public virtual DbSet<Models.DB.User> Users { get; set; } = null!;
         public virtual DbSet<Models.DB.Auth.UserDevice> UserDevices { get; set; } = null!;
+        public virtual DbSet<Models.DB.Auth.PsnAccount> PsnAccounts { get; set; } = null!;
         public virtual DbSet<Models.DB.Base.Settings> Settings { get; set; } = null!;
         public virtual DbSet<Models.DB.Base.Log> Logs { get; set; } = null!;
         public virtual DbSet<Models.DB.Base.Enum> Enums { get; set; } = null!;
@@ -60,6 +61,16 @@ namespace RemotePlay.Models.Context
                     .WithMany()
                     .HasForeignKey(d => d.DeviceId)
                     .HasConstraintName("foreign_k_userdevice_k")
+                    .OnDelete(DeleteBehavior.Cascade);
+            });
+
+            modelBuilder.Entity<Models.DB.Auth.PsnAccount>(entity =>
+            {
+                entity.ToTable("t_psn_account");
+                entity.HasIndex(e => new { e.UserId, e.PsnUsername }).IsUnique();
+                entity.HasOne(d => d.User)
+                    .WithMany()
+                    .HasForeignKey(d => d.UserId)
                     .OnDelete(DeleteBehavior.Cascade);
             });
             #endregion

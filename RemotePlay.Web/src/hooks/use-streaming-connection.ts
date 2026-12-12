@@ -1083,6 +1083,12 @@ export function useStreamingConnection({
         throw new Error(t('streaming.connection.errors.deviceNotFound'))
       }
 
+      // PSN 异地设备没有可探测的 IP，也无法预先知道在线状态：唤醒与加入由后端在创建会话时完成
+      if (device.connectionMode === 'PSN') {
+        setConnectionState(t('streaming.connection.state.connectingPsn'))
+        return true
+      }
+
       if (!device.ipAddress) {
         throw new Error(t('streaming.connection.errors.ipNotSet'))
       }

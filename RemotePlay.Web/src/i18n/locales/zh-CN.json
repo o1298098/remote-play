@@ -158,7 +158,8 @@
       "status": {
         "online": "在线",
         "offline": "离线",
-        "standby": "待机"
+        "standby": "待机",
+        "remote": "PSN 异地"
       },
       "available": "可用：待机开启",
       "readyToPlay": "可以开玩",
@@ -557,6 +558,41 @@
         "manualIpHint": "如果知道设备的IP地址，可以直接输入进行连接",
         "unknownType": "未知类型"
       },
+      "remote": {
+        "tabLocal": "本地网络",
+        "tabRemote": "PSN 异地",
+        "loginTitle": "登录 PSN 以使用异地连接",
+        "loginHint": "异地连接通过 PSN 账号查找你的主机，无需与主机处于同一网络。",
+        "loginButton": "登录 PSN",
+        "pasteTitle": "在新打开的标签页完成登录后，复制地址栏中的完整 URL（包含 code= 参数），再切回本页即可自动识别；也可以手动粘贴到下方",
+        "loading": "正在获取主机列表...",
+        "account": "当前账号：{{name}}",
+        "refresh": "刷新",
+        "switchAccount": "切换账号",
+        "noDevices": "未找到主机",
+        "noDevicesHint": "请确认主机已登录该 PSN 账号，并在设置中开启远程游玩",
+        "remotePlayEnabled": "已开启远程游玩",
+        "remotePlayDisabled": "未开启远程游玩",
+        "selectedHint": "异地连接无需 PIN 码，也无需单独注册：每次连接时会用你的 PSN 账号自动向主机注册。异地串流功能仍在开发中，绑定后暂时只能在设备列表中看到。",
+        "bind": {
+          "button": "绑定此主机",
+          "success": "绑定成功",
+          "successHint": "主机已添加到设备列表（PSN 异地连接）",
+          "failed": "绑定失败"
+        },
+        "probe": {
+          "button": "测试连接",
+          "running": "测试中…（最长约 2 分钟）",
+          "wakeWarning": "该操作会发起真实的 PSN 会话，可能会唤醒处于待机状态的主机。",
+          "success": "连接测试通过",
+          "failed": "连接测试失败"
+        },
+        "errors": {
+          "loadFailed": "获取 PSN 主机列表失败",
+          "notAuthorized": "未获得异地连接授权",
+          "notAuthorizedHint": "登录成功，但缺少异地连接所需的权限，请重新登录一次"
+        }
+      },
       "bind": {
         "deviceName": "设备名称",
         "deviceNamePlaceholder": "为设备起一个名称",
@@ -677,6 +713,7 @@
         "waitingReadyWithTime": "等待设备就绪... ({{seconds}}秒)",
         "connecting": "正在连接...",
         "creatingSession": "正在创建会话...",
+        "connectingPsn": "正在通过 PSN 连接主机（待机的主机会被唤醒，可能需要一两分钟）...",
         "connected": "已连接",
         "failed": "连接失败"
       },

@@ -83,6 +83,8 @@ export interface UserDevice {
   systemVersion?: string
   isRegistered: boolean
   status?: string
+  /** 连接方式：LAN（局域网）或 PSN（PSN 异地） */
+  connectionMode?: 'LAN' | 'PSN'
   lastUsedAt?: string
   createdAt: string
   settings?: DeviceStreamingSettings
