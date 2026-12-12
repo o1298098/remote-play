@@ -659,6 +659,12 @@
     }
   },
   "streaming": {
+    "controllerMapping": {
+      "open": "Controller mapping",
+      "title": "Controller mapping",
+      "description": "Click a button on the controller, then press a key or mouse button. Changes apply immediately without leaving the stream.",
+      "done": "Done"
+    },
     "monitor": {
       "enable": "Enable monitoring",
       "disable": "Disable monitoring",

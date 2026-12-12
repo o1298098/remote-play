@@ -1,19 +1,21 @@
 import { useState, useRef, useEffect } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Button } from '@/components/ui/button'
-import { ArrowLeft, Activity, ChevronUp, ChevronDown } from 'lucide-react'
+import { ArrowLeft, Activity, ChevronUp, ChevronDown, Gamepad2 } from 'lucide-react'
 import { useDevice } from '@/hooks/use-device'
 
 interface StreamingTopBarProps {
   onBack: () => void
   isStatsEnabled?: boolean
   onStatsToggle?: (enabled: boolean) => void
+  onControllerMapping?: () => void
 }
 
 export function StreamingTopBar({
   onBack,
   isStatsEnabled = false,
   onStatsToggle,
+  onControllerMapping,
 }: StreamingTopBarProps) {
   const { t } = useTranslation()
   const { isMobile } = useDevice()
@@ -135,6 +137,22 @@ export function StreamingTopBar({
                 <ArrowLeft className="h-5 w-5" />
               </button>
 
+              {/* 手柄映射 */}
+              {onControllerMapping && (
+                <button
+                  onClick={onControllerMapping}
+                  className="flex items-center justify-center text-white/80 hover:text-white active:scale-95 transition-all"
+                  style={{
+                    touchAction: 'manipulation',
+                    width: '40px',
+                    height: '40px',
+                  }}
+                  aria-label={t('streaming.controllerMapping.open', '手柄映射')}
+                >
+                  <Gamepad2 className="h-5 w-5" />
+                </button>
+              )}
+
               {/* 统计开关 */}
               {onStatsToggle && (
                 <button
@@ -210,6 +228,25 @@ export function StreamingTopBar({
             </Button>
 
             <div className="flex items-center gap-2">
+              {onControllerMapping && (
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  onClick={onControllerMapping}
+                  className="rounded-full shadow-none bg-transparent text-white opacity-80 hover:bg-transparent hover:text-white hover:opacity-100 focus-visible:ring-0 focus-visible:ring-offset-0"
+                  style={{
+                    pointerEvents: 'auto',
+                    backdropFilter: 'none',
+                    border: 'none',
+                    backgroundColor: 'transparent',
+                    boxShadow: 'none',
+                  }}
+                  aria-label={t('streaming.controllerMapping.open')}
+                  title={t('streaming.controllerMapping.open')}
+                >
+                  <Gamepad2 className="h-5 w-5" />
+                </Button>
+              )}
               {onStatsToggle && (
               <Button
                 variant="ghost"

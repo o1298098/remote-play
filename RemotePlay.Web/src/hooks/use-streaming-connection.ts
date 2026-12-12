@@ -3776,6 +3776,22 @@ export function useStreamingConnection({
     setIsStatsEnabled(enabled)
   }, [])
 
+  const setKeyboardCaptureEnabled = useCallback(
+    (enabled: boolean) => {
+      if (!enabled) {
+        if (keyboardCleanupRef.current) {
+          keyboardCleanupRef.current()
+          keyboardCleanupRef.current = null
+        }
+        return
+      }
+      if (isConnectedRef.current) {
+        setupKeyboardControl()
+      }
+    },
+    [setupKeyboardControl]
+  )
+
   return {
     isConnected,
     isConnecting,
@@ -3785,6 +3801,7 @@ export function useStreamingConnection({
     connectionStats,
     isStatsMonitoringEnabled: isStatsEnabled,
     setStatsMonitoring,
+    setKeyboardCaptureEnabled,
     refreshStream,
     forceResetReorderQueue,
     webrtcSessionId,

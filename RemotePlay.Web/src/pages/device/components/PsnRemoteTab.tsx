@@ -6,12 +6,11 @@ import {
   psnRemoteService,
   PSN_LOGIN_REQUIRED_CODE,
   type PsnRemoteDevice,
-  type PsnProbeResult,
 } from '@/service/psn-remote.service'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
-import { Loader2, LogIn, RefreshCw, Cloud, ExternalLink, Activity, CheckCircle2, XCircle, Link2 } from 'lucide-react'
+import { Loader2, LogIn, RefreshCw, Cloud, ExternalLink } from 'lucide-react'
 import { PS5Icon } from '@/components/icons/PS5Icon'
 import { PS4Icon } from '@/components/icons/PS4Icon'
 
@@ -19,11 +18,20 @@ const STORAGE_KEY = 'psn_remote_username'
 
 type Status = 'idle' | 'loading' | 'needLogin' | 'ready' | 'error'
 
+export interface PsnRemoteBindState {
+  canBind: boolean
+  isBinding: boolean
+}
+
 interface PsnRemoteTabProps {
   /** 标签页是否处于激活状态（激活时才会加载主机列表） */
   active: boolean
   /** 主机绑定成功后调用（用于刷新设备列表并关闭对话框） */
   onBound?: () => void
+  /** 绑定按钮状态变化（供对话框底栏使用） */
+  onBindStateChange?: (state: PsnRemoteBindState) => void
+  /** 父组件触发绑定 */
+  bindActionRef?: React.MutableRefObject<(() => Promise<void>) | null>
 }
 
 function shortDuid(duid: string): string {
@@ -33,7 +41,7 @@ function shortDuid(duid: string): string {
 /**
  * PSN 异地连接：先登录 PSN，再从账号下选择主机
  */
-export function PsnRemoteTab({ active, onBound }: PsnRemoteTabProps) {
+export function PsnRemoteTab({ active, onBound, onBindStateChange, bindActionRef }: PsnRemoteTabProps) {
   const { t } = useTranslation()
   const { toast } = useToast()
 
@@ -42,8 +50,6 @@ export function PsnRemoteTab({ active, onBound }: PsnRemoteTabProps) {
   const [errorMessage, setErrorMessage] = useState('')
   const [devices, setDevices] = useState<PsnRemoteDevice[]>([])
   const [selectedDuid, setSelectedDuid] = useState<string | null>(null)
-  const [isProbing, setIsProbing] = useState(false)
-  const [probeResult, setProbeResult] = useState<PsnProbeResult | null>(null)
   const [isBinding, setIsBinding] = useState(false)
 
   const [isLoggingIn, setIsLoggingIn] = useState(false)
@@ -264,7 +270,7 @@ export function PsnRemoteTab({ active, onBound }: PsnRemoteTabProps) {
 
   const selectedDevice = devices.find((d) => d.duid === selectedDuid) ?? null
 
-  const handleBind = async () => {
+  const handleBind = useCallback(async () => {
     if (!selectedDevice || isBinding) return
     setIsBinding(true)
     try {
@@ -299,36 +305,22 @@ export function PsnRemoteTab({ active, onBound }: PsnRemoteTabProps) {
     } finally {
       setIsBinding(false)
     }
-  }
+  }, [selectedDevice, isBinding, username, toast, t, onBound])
 
-  const handleProbe = async () => {
-    if (!selectedDevice || isProbing) return
-    setIsProbing(true)
-    setProbeResult(null)
-    try {
-      const response = await psnRemoteService.probe(username, selectedDevice.duid, selectedDevice.platform || 'PS5')
-      if (response.success && response.result) {
-        setProbeResult(response.result)
-      } else if (Number(response.errorCode) === PSN_LOGIN_REQUIRED_CODE) {
-        setDevices([])
-        setStatus('needLogin')
-      } else {
-        toast({
-          title: t('devices.bindDevice.remote.probe.failed'),
-          description: response.errorMessage || response.message,
-          variant: 'destructive',
-        })
-      }
-    } catch (error) {
-      toast({
-        title: t('devices.bindDevice.remote.probe.failed'),
-        description: error instanceof Error ? error.message : undefined,
-        variant: 'destructive',
-      })
-    } finally {
-      setIsProbing(false)
+  useEffect(() => {
+    onBindStateChange?.({
+      canBind: status === 'ready' && !!selectedDevice && !isBinding,
+      isBinding,
+    })
+  }, [status, selectedDevice, isBinding, onBindStateChange])
+
+  useEffect(() => {
+    if (!bindActionRef) return
+    bindActionRef.current = handleBind
+    return () => {
+      bindActionRef.current = null
     }
-  }
+  }, [bindActionRef, handleBind])
 
   return (
     <div className="space-y-4">
@@ -484,10 +476,7 @@ export function PsnRemoteTab({ active, onBound }: PsnRemoteTabProps) {
                 return (
                   <div
                     key={device.duid}
-                    onClick={() => {
-                      if (!isProbing && device.duid !== selectedDuid) setProbeResult(null)
-                      setSelectedDuid(device.duid)
-                    }}
+                    onClick={() => setSelectedDuid(device.duid)}
                     className={`group p-4 bg-white dark:bg-gray-800 border-2 rounded-xl cursor-pointer transition-all duration-200 ${
                       isSelected
                         ? 'border-blue-500 dark:border-blue-400 shadow-md'
@@ -524,84 +513,6 @@ export function PsnRemoteTab({ active, onBound }: PsnRemoteTabProps) {
                   </div>
                 )
               })}
-            </div>
-          )}
-
-          {selectedDevice && (
-            <div className="p-3 bg-blue-50 dark:bg-blue-900/20 border border-blue-200 dark:border-blue-800 rounded-lg space-y-1">
-              <p className="text-xs font-medium text-blue-900 dark:text-blue-100 break-all">
-                DUID: <span className="font-mono">{selectedDevice.duid}</span>
-              </p>
-              <p className="text-xs text-blue-700 dark:text-blue-300">
-                {t('devices.bindDevice.remote.selectedHint')}
-              </p>
-              <div className="pt-2">
-                <div className="flex flex-wrap gap-2">
-                  <Button
-                    size="sm"
-                    onClick={handleBind}
-                    disabled={isBinding || isProbing}
-                    className="bg-blue-600 hover:bg-blue-700 text-white"
-                  >
-                    {isBinding ? (
-                      <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
-                    ) : (
-                      <Link2 className="mr-1.5 h-3.5 w-3.5" />
-                    )}
-                    {t('devices.bindDevice.remote.bind.button')}
-                  </Button>
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    onClick={handleProbe}
-                    disabled={isProbing || isBinding}
-                  >
-                    {isProbing ? (
-                      <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
-                    ) : (
-                      <Activity className="mr-1.5 h-3.5 w-3.5" />
-                    )}
-                    {isProbing
-                      ? t('devices.bindDevice.remote.probe.running')
-                      : t('devices.bindDevice.remote.probe.button')}
-                  </Button>
-                </div>
-                <p className="text-xs text-blue-700/80 dark:text-blue-300/80 mt-1.5">
-                  {t('devices.bindDevice.remote.probe.wakeWarning')}
-                </p>
-              </div>
-            </div>
-          )}
-
-          {probeResult && (
-            <div className="p-3 border rounded-lg space-y-1.5 bg-white dark:bg-gray-800 border-gray-200 dark:border-gray-700">
-              <p
-                className={`text-sm font-medium ${
-                  probeResult.success ? 'text-green-600 dark:text-green-400' : 'text-red-600 dark:text-red-400'
-                }`}
-              >
-                {probeResult.success
-                  ? t('devices.bindDevice.remote.probe.success')
-                  : t('devices.bindDevice.remote.probe.failed')}
-              </p>
-              <ul className="space-y-1">
-                {probeResult.steps.map((step, index) => (
-                  <li key={index} className="flex items-start gap-2 text-xs">
-                    {step.success ? (
-                      <CheckCircle2 className="h-3.5 w-3.5 mt-0.5 flex-shrink-0 text-green-500" />
-                    ) : (
-                      <XCircle className="h-3.5 w-3.5 mt-0.5 flex-shrink-0 text-red-500" />
-                    )}
-                    <div className="min-w-0">
-                      <span className="text-gray-900 dark:text-gray-100">{step.name}</span>
-                      <span className="text-gray-400 ml-1.5">{(step.elapsedMs / 1000).toFixed(1)}s</span>
-                      {step.detail && (
-                        <div className="text-gray-500 dark:text-gray-400 break-all">{step.detail}</div>
-                      )}
-                    </div>
-                  </li>
-                ))}
-              </ul>
             </div>
           )}
         </div>

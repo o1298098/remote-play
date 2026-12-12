@@ -659,6 +659,12 @@
     }
   },
   "streaming": {
+    "controllerMapping": {
+      "open": "手柄映射",
+      "title": "手柄映射",
+      "description": "点击手柄按键后按下键盘或鼠标完成映射，改完立即生效，无需退出串流",
+      "done": "完成"
+    },
     "monitor": {
       "enable": "开启监控",
       "disable": "关闭监控",

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useCallback } from 'react'
+import { useEffect, useMemo, useRef, useCallback, useState } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import { useToast } from '@/hooks/use-toast'
 import { Wifi, AlertTriangle } from 'lucide-react'
@@ -7,6 +7,7 @@ import { StreamingVideoPlayer } from './components/StreamingVideoPlayer'
 import { StreamingLoading } from './components/StreamingLoading'
 import { StreamingTopBar } from './components/StreamingTopBar'
 import { StreamingStatsOverlay } from './components/StreamingStatsOverlay'
+import { StreamingControllerMappingPanel } from './components/StreamingControllerMappingPanel'
 import { MobileVirtualController } from './components/MobileVirtualController'
 import { MobileVirtualControllerPortrait } from './components/MobileVirtualControllerPortrait'
 import { MobileStatsBar } from './components/MobileStatsBar'
@@ -25,6 +26,7 @@ export default function Streaming() {
   const videoRef = useRef<HTMLVideoElement>(null)
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const containerRef = useRef<HTMLDivElement>(null)
+  const [mappingPanelOpen, setMappingPanelOpen] = useState(false)
   
   const isLikelyLan = useMemo(() => {
     if (typeof window === 'undefined') {
@@ -78,6 +80,7 @@ export default function Streaming() {
     connectionStats,
     isStatsMonitoringEnabled,
     setStatsMonitoring,
+    setKeyboardCaptureEnabled,
     webrtcSessionId,
     isStalling,
   } = useStreamingConnection({
@@ -102,6 +105,14 @@ export default function Streaming() {
       }, 3000)
     },
   })
+
+  useEffect(() => {
+    setKeyboardCaptureEnabled(!mappingPanelOpen)
+  }, [mappingPanelOpen, setKeyboardCaptureEnabled])
+
+  const handleOpenControllerMapping = useCallback(() => {
+    setMappingPanelOpen(true)
+  }, [])
 
   // 在移动端开始连接时自动进入页面全屏并锁定横屏
   useEffect(() => {
@@ -446,8 +457,14 @@ export default function Streaming() {
           onBack={handleBack}
           isStatsEnabled={isStatsMonitoringEnabled}
           onStatsToggle={isConnected ? setStatsMonitoring : undefined}
+          onControllerMapping={isConnected ? handleOpenControllerMapping : undefined}
         />
       )}
+
+      <StreamingControllerMappingPanel
+        open={mappingPanelOpen}
+        onOpenChange={setMappingPanelOpen}
+      />
 
       {/* 移动端顶部统计栏 - 只在开启统计时显示 */}
       {isMobile && isStatsMonitoringEnabled && isConnected && (

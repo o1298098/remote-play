@@ -12,7 +12,6 @@ import { useGamepad, useGamepadInput } from '@/hooks/use-gamepad'
 import { type GamepadInputEvent } from '@/service/gamepad.service'
 import {
   type ControllerButton,
-  type ButtonMapping,
   type ControllerMappings,
   type StickDirection,
   getDefaultControllerMappings,
@@ -478,22 +477,6 @@ export default function ControllerMapping() {
     })
   }
 
-  const handleClearMapping = (button: ControllerButton) => {
-    setMappings(prev => ({
-      ...prev,
-      buttons: {
-        ...prev.buttons,
-        [button]: { button },
-      }
-    }))
-    toast({
-      title: t('devices.controllerMapping.mappingCleared'),
-      description: t('devices.controllerMapping.mappingClearedDescription', {
-          button: t(`devices.controllerMapping.buttons.${button}`)
-      }),
-    })
-  }
-
   const handleStartLeftStickMapping = (direction: StickDirection) => {
     setIsListening(null)
     setLeftStickListening(direction)
@@ -549,19 +532,6 @@ export default function ControllerMapping() {
       title: t('devices.controllerMapping.reset'),
       description: t('devices.controllerMapping.resetDescription'),
     })
-  }
-
-  const getMappingDisplay = (mapping?: ButtonMapping): string => {
-    if (!mapping) {
-      return ''
-    }
-    if (mapping.isMouse && mapping.mouseButton !== undefined) {
-      return t(`devices.controllerMapping.mouseButtons.${mapping.mouseButton}`)
-    }
-    if (mapping.key) {
-      return formatKeyDisplay(mapping.key)
-    }
-    return ''
   }
 
   useEffect(() => {
@@ -906,73 +876,6 @@ export default function ControllerMapping() {
                   isListening={isListening}
                   leftStickListening={leftStickListening}
                 />
-              </div>
-            </CardContent>
-          </Card>
-
-          {/* Button List (Alternative) */}
-          <Card>
-            <CardHeader>
-              <CardTitle className="text-base">
-                {t('devices.controllerMapping.buttonList.title')}
-              </CardTitle>
-              <CardDescription>
-                {t('devices.controllerMapping.buttonList.description')}
-              </CardDescription>
-            </CardHeader>
-            <CardContent>
-              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
-                {(Object.keys(mappings.buttons) as ControllerButton[]).map((button) => {
-                  const mapping = mappings.buttons[button]
-                  const isActive = isListening === button
-                  const hasMapping =
-                    Boolean(mapping?.key) ||
-                    (mapping?.mouseButton !== undefined && mapping?.mouseButton !== null)
-                  
-                  return (
-                    <div
-                      key={button}
-                      className={`p-3 rounded-lg border transition-all ${
-                        isActive
-                          ? 'border-blue-500 dark:border-blue-400 bg-blue-50 dark:bg-blue-900/30 animate-pulse'
-                          : 'border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 hover:border-blue-300 dark:hover:border-blue-700'
-                      }`}
-                    >
-                      <div className="flex items-center justify-between mb-2">
-                        <span className="text-sm font-medium text-gray-900 dark:text-white">
-                          {t(`devices.controllerMapping.buttons.${button}`)}
-                        </span>
-                        {mapping.key || mapping.mouseButton !== undefined ? (
-                          <Button
-                            variant="ghost"
-                            size="sm"
-                            onClick={() => handleClearMapping(button)}
-                            className="h-5 w-5 p-0 text-xs"
-                          >
-                            ✕
-                          </Button>
-                        ) : null}
-                      </div>
-                      <Button
-                        variant={mapping.key || mapping.mouseButton !== undefined ? 'default' : 'outline'}
-                        size="sm"
-                        onClick={() => handleStartMapping(button)}
-                        disabled={isActive}
-                        className={`w-full ${
-                          isActive
-                            ? 'bg-blue-600 dark:bg-blue-600 text-white'
-                            : ''
-                        }`}
-                      >
-                        {isActive
-                          ? t('devices.controllerMapping.listening')
-                          : hasMapping
-                          ? getMappingDisplay(mapping)
-                          : t('devices.controllerMapping.mapButton')}
-                      </Button>
-                    </div>
-                  )
-                })}
               </div>
             </CardContent>
           </Card>
