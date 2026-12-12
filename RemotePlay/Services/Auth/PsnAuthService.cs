@@ -1,4 +1,5 @@
 using RemotePlay.Contracts.Services;
+using RemotePlay.Models.PlayStation;
 using System.Net.Http.Headers;
 using System.Security.Cryptography;
 using System.Text;
@@ -8,9 +9,9 @@ namespace RemotePlay.Services.Auth
     /// <summary>
     /// OAuth Service for PSN Authentication
     /// </summary>
-    public class OAuthService : IOAuthService
+    public class PsnAuthService : IPsnAuthService
     {
-        private readonly ILogger<OAuthService> _logger;
+        private readonly ILogger<PsnAuthService> _logger;
         private readonly HttpClient _httpClient;
 
         // PSN OAuth constants
@@ -19,7 +20,13 @@ namespace RemotePlay.Services.Auth
         private const string REDIRECT_URI = "https://remoteplay.dl.playstation.net/remoteplay/redirect";
         private const string TOKEN_URL = "https://auth.api.sonyentertainmentnetwork.com/2.0/oauth/token";
 
-        public OAuthService(ILogger<OAuthService> logger, HttpClient httpClient)
+        // Local streaming only needs psn:clientapp; remote streaming (PSN Remote Connect) also needs the last three
+        private const string BASE_SCOPE = "psn:clientapp";
+        private const string REMOTE_SCOPE =
+            "psn:clientapp referenceDataService:countryConfig.read " +
+            "pushNotification:webSocket.desktop.connect sessionManager:remotePlaySession.system.update";
+
+        public PsnAuthService(ILogger<PsnAuthService> logger, HttpClient httpClient)
         {
             _logger = logger;
             _httpClient = httpClient;
@@ -29,11 +36,13 @@ namespace RemotePlay.Services.Auth
         /// Get PSN login URL for user authentication
         /// </summary>
         /// <param name="redirectUri">Optional custom redirect URI. If not provided, uses default PSN redirect URI.</param>
+        /// <param name="includeRemoteScopes">Whether to request the extra scopes required by PSN Remote Connect</param>
         /// <returns>Login URL</returns>
-        public string GetLoginUrl(string? redirectUri = null)
+        public string GetLoginUrl(string? redirectUri = null, bool includeRemoteScopes = true)
         {
             // Use custom redirect URI if provided, otherwise use default
             var redirectUriToUse = redirectUri ?? REDIRECT_URI;
+            var scope = Uri.EscapeDataString(includeRemoteScopes ? REMOTE_SCOPE : BASE_SCOPE);
             
             // Build the complete login URL with all required parameters from Python version
             var url = "https://auth.api.sonyentertainmentnetwork.com/2.0/oauth/authorize" +
@@ -41,7 +50,7 @@ namespace RemotePlay.Services.Auth
                      "&response_type=code" +
                      $"&client_id={CLIENT_ID}" +
                      $"&redirect_uri={redirectUriToUse}" +
-                     "&scope=psn:clientapp" +
+                     $"&scope={scope}" +
                      "&request_locale=en_US" +
                      "&ui=pr" +
                      "&service_logo=ps" +
@@ -49,6 +58,8 @@ namespace RemotePlay.Services.Auth
                      "&smcid=remoteplay" +
                      "&prompt=always" +
                      "&PlatformPrivacyWs1=minimal" +
+                     // The remote streaming push channel requires the token to carry the client device ID at authorization time, otherwise the WebSocket handshake is rejected with 403
+                     (includeRemoteScopes ? $"&duid={GenerateClientDuid()}" : string.Empty) +
                      "&no_captcha=true";
 
             _logger.LogInformation("Generated PSN login URL with redirect_uri: {RedirectUri}", redirectUriToUse);
@@ -70,7 +81,7 @@ namespace RemotePlay.Services.Auth
                     return null;
                 }
 
-                // Validate redirect URL - 允许我们的前端回调URL或默认PSN回调URL
+                // Validate redirect URL - allow our frontend callback URL or the default PSN callback URL
                 var isValidRedirect = redirectUrl.StartsWith(REDIRECT_URI) || 
                                      redirectUrl.Contains("/oauth/callback") ||
                                      redirectUrl.Contains("code=");
@@ -78,7 +89,7 @@ namespace RemotePlay.Services.Auth
                 if (!isValidRedirect)
                 {
                     _logger.LogWarning("Redirect URL may not be valid: {RedirectUrl}", redirectUrl);
-                    // 不直接返回null，尝试继续处理
+                    // Don't return null directly; try to keep processing
                 }
 
                 // Extract code from redirect URL
@@ -104,6 +115,7 @@ namespace RemotePlay.Services.Auth
                 {
                     { "grant_type", "authorization_code" },
                     { "code", code },
+                    { "scope", REMOTE_SCOPE },
                     { "redirect_uri", REDIRECT_URI }
                 };
 
@@ -174,8 +186,17 @@ namespace RemotePlay.Services.Auth
                 // Format account info (same as Python _format_account_info)
                 var result = FormatAccountInfo(accountResult);
 
-                _logger.LogInformation("Successfully retrieved user account: {OnlineId}",
-                    result.GetValueOrDefault("online_id"));
+                // Keep the tokens for remote streaming (PSN Remote Connect)
+                var tokenSet = ParseTokenSet(tokenResult);
+                if (tokenSet != null)
+                {
+                    result["psn_access_token"] = tokenSet.AccessToken;
+                    result["psn_refresh_token"] = tokenSet.RefreshToken;
+                    result["psn_token_expires_at"] = tokenSet.ExpiresAtUtc.ToString("O");
+                }
+
+                _logger.LogInformation("Successfully retrieved user account: {OnlineId}, remote token: {HasRemoteToken}",
+                    result.GetValueOrDefault("online_id"), tokenSet != null && !string.IsNullOrEmpty(tokenSet.RefreshToken));
                 return result;
             }
             catch (Exception ex)
@@ -183,6 +204,92 @@ namespace RemotePlay.Services.Auth
                 _logger.LogError(ex, "Error getting user account from redirect URL");
                 return null;
             }
+        }
+
+        /// <summary>
+        /// Exchanges a refresh_token for a new access_token
+        /// </summary>
+        public async Task<PsnTokenSet?> RefreshTokenAsync(string refreshToken, CancellationToken cancellationToken = default)
+        {
+            if (string.IsNullOrWhiteSpace(refreshToken))
+                return null;
+
+            try
+            {
+                var request = new HttpRequestMessage(HttpMethod.Post, TOKEN_URL)
+                {
+                    Content = new FormUrlEncodedContent(new Dictionary<string, string>
+                    {
+                        { "grant_type", "refresh_token" },
+                        { "refresh_token", refreshToken },
+                        { "scope", REMOTE_SCOPE },
+                        { "redirect_uri", REDIRECT_URI }
+                    })
+                };
+                request.Headers.Authorization = new AuthenticationHeaderValue("Basic", BuildBasicAuthValue());
+
+                var response = await _httpClient.SendAsync(request, cancellationToken);
+                var body = await response.Content.ReadAsStringAsync(cancellationToken);
+                if (!response.IsSuccessStatusCode)
+                {
+                    // Don't log the body, which may contain tokens; log only the status code and error description
+                    _logger.LogWarning("Failed to refresh PSN token: {StatusCode}, Error: {Error}", response.StatusCode, body);
+                    return null;
+                }
+
+                var json = System.Text.Json.JsonSerializer.Deserialize<Dictionary<string, object>>(body);
+                var tokenSet = json == null ? null : ParseTokenSet(json);
+                if (tokenSet == null)
+                {
+                    _logger.LogWarning("PSN token refresh response did not contain access_token");
+                    return null;
+                }
+
+                // Reuse the old refresh_token if the server did not rotate it
+                if (string.IsNullOrEmpty(tokenSet.RefreshToken))
+                    tokenSet.RefreshToken = refreshToken;
+
+                _logger.LogInformation("PSN token refreshed, expires at {ExpiresAt:u}", tokenSet.ExpiresAtUtc);
+                return tokenSet;
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Error refreshing PSN token");
+                return null;
+            }
+        }
+
+        /// <summary>
+        /// Generates a client device ID: fixed prefix + 16 random bytes in hex (48 characters in total)
+        /// </summary>
+        private static string GenerateClientDuid() =>
+            "0000000700410080" + Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(16)).ToLowerInvariant();
+
+        internal static string BuildBasicAuthValue()
+        {
+            var clientSecret = Encoding.UTF8.GetString(Convert.FromBase64String(CLIENT_SECRET));
+            return Convert.ToBase64String(Encoding.ASCII.GetBytes($"{CLIENT_ID}:{clientSecret}"));
+        }
+
+        private static PsnTokenSet? ParseTokenSet(Dictionary<string, object> tokenResult)
+        {
+            if (!tokenResult.TryGetValue("access_token", out var accessObj) || string.IsNullOrEmpty(accessObj?.ToString()))
+                return null;
+
+            var expiresIn = 3600;
+            if (tokenResult.TryGetValue("expires_in", out var expiresObj) && int.TryParse(expiresObj?.ToString(), out var seconds) && seconds > 0)
+                expiresIn = seconds;
+
+            return new PsnTokenSet
+            {
+                AccessToken = accessObj!.ToString()!,
+                RefreshToken = tokenResult.TryGetValue("refresh_token", out var refreshObj) ? refreshObj?.ToString() ?? string.Empty : string.Empty,
+                ExpiresAtUtc = DateTime.UtcNow.AddSeconds(expiresIn)
+            };
         }
 
         /// <summary>
@@ -260,7 +367,7 @@ namespace RemotePlay.Services.Auth
             else if (encoding == "base64")
             {
                 // Python: base64.b64encode(bytes.fromhex(user_id)[:8])
-                // user_id应该是十六进制字符串（16字节 = 32个字符）
+                // user_id should be a hex string (16 bytes = 32 characters)
                 try
                 {
                     _logger.LogDebug("Attempting to parse user_id as hex string, length: {Length}", userId.Length);
@@ -268,7 +375,7 @@ namespace RemotePlay.Services.Auth
                     byte[] userIdBytes = Convert.FromHexString(userId);
                     _logger.LogDebug("Parsed {Count} bytes from hex", userIdBytes.Length);
 
-                    // 取前8字节
+                    // Take the first 8 bytes
                     byte[] first8Bytes = userIdBytes.Take(8).ToArray();
                     _logger.LogDebug("First 8 bytes: {Hex}", Convert.ToHexString(first8Bytes));
 

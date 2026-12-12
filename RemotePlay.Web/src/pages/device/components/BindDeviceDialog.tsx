@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useRef, useCallback } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useToast } from '@/hooks/use-toast'
 import { playStationService, type ConsoleInfo } from '@/service/playstation.service'
@@ -14,9 +14,10 @@ import {
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
-import { Loader2, Search, Wifi, ChevronDown, Sparkles, ExternalLink, Key } from 'lucide-react'
+import { Loader2, Search, Wifi, Cloud, ChevronDown, Sparkles, ExternalLink, Key, Link2 } from 'lucide-react'
 import { PS5Icon } from '@/components/icons/PS5Icon'
 import { PS4Icon } from '@/components/icons/PS4Icon'
+import { PsnRemoteTab, type PsnRemoteBindState } from './PsnRemoteTab'
 
 interface BindDeviceDialogProps {
   open: boolean
@@ -38,8 +39,17 @@ export function BindDeviceDialog({
   const { t } = useTranslation()
   const { toast } = useToast()
   const [step, setStep] = useState<'discover' | 'bind'>('discover')
+  const [mode, setMode] = useState<'local' | 'remote'>('local')
   const [isDiscovering, setIsDiscovering] = useState(false)
   const [isBinding, setIsBinding] = useState(false)
+  const [remoteBindState, setRemoteBindState] = useState<PsnRemoteBindState>({
+    canBind: false,
+    isBinding: false,
+  })
+  const remoteBindActionRef = useRef<(() => Promise<void>) | null>(null)
+  const handleRemoteBindStateChange = useCallback((state: PsnRemoteBindState) => {
+    setRemoteBindState(state)
+  }, [])
   const [discoveredDevices, setDiscoveredDevices] = useState<ConsoleInfo[]>([])
   const [selectedDevice, setSelectedDevice] = useState<ConsoleInfo | null>(null)
   const [hostIp, setHostIp] = useState('')
@@ -232,6 +242,7 @@ export function BindDeviceDialog({
 
   const handleClose = () => {
     setStep('discover')
+    setMode('local')
     setDiscoveredDevices([])
     setSelectedDevice(null)
     setHostIp('')
@@ -604,7 +615,38 @@ export function BindDeviceDialog({
 
         <div className="p-6 space-y-6 max-h-[60vh] overflow-y-auto bg-white dark:bg-gray-950">
 
-        {step === 'discover' ? (
+        {/* 连接方式切换：本地网络 / PSN 异地 */}
+        {step === 'discover' && !initialDevice && (
+          <div className="grid grid-cols-2 gap-1 p-1 bg-gray-100 dark:bg-gray-800 rounded-lg">
+            {(['local', 'remote'] as const).map((m) => (
+              <button
+                key={m}
+                type="button"
+                onClick={() => setMode(m)}
+                className={`flex items-center justify-center gap-2 py-2 text-sm font-medium rounded-md transition-colors ${
+                  mode === m
+                    ? 'bg-white dark:bg-gray-950 text-blue-600 dark:text-blue-400 shadow-sm'
+                    : 'text-gray-600 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white'
+                }`}
+              >
+                {m === 'local' ? <Wifi className="h-4 w-4" /> : <Cloud className="h-4 w-4" />}
+                {t(m === 'local' ? 'devices.bindDevice.remote.tabLocal' : 'devices.bindDevice.remote.tabRemote')}
+              </button>
+            ))}
+          </div>
+        )}
+
+        {step === 'discover' && mode === 'remote' && !initialDevice ? (
+          <PsnRemoteTab
+            active={open}
+            onBound={() => {
+              onSuccess?.()
+              handleClose()
+            }}
+            onBindStateChange={handleRemoteBindStateChange}
+            bindActionRef={remoteBindActionRef}
+          />
+        ) : step === 'discover' ? (
           <div className="space-y-4">
             {/* 自动扫描状态显示 */}
             {isDiscovering && (
@@ -1020,11 +1062,30 @@ export function BindDeviceDialog({
           <Button 
             variant="outline" 
             onClick={handleClose} 
-            disabled={isBinding || isDiscovering}
+            disabled={isBinding || isDiscovering || remoteBindState.isBinding}
             className="hover:bg-gray-100"
           >
             {t('common.cancel')}
           </Button>
+          {mode === 'remote' && step === 'discover' && !initialDevice && (
+            <Button
+              onClick={() => void remoteBindActionRef.current?.()}
+              disabled={!remoteBindState.canBind || remoteBindState.isBinding}
+              className="bg-blue-600 hover:bg-blue-700 text-white shadow-sm hover:shadow-md transition-all"
+            >
+              {remoteBindState.isBinding ? (
+                <>
+                  <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                  {t('devices.bindDevice.bind.binding')}
+                </>
+              ) : (
+                <>
+                  <Link2 className="mr-2 h-4 w-4" />
+                  {t('devices.bindDevice.remote.bind.button')}
+                </>
+              )}
+            </Button>
+          )}
           {step === 'bind' && (
             <Button 
               onClick={handleBind} 

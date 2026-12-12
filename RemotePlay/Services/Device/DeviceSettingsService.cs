@@ -100,6 +100,7 @@ namespace RemotePlay.Services.Device
                     SystemVersion = ud.Device.SystemVersion,
                     IsRegistered = ud.Device.IsRegistered ?? false,
                     Status = ud.Device.Status,
+                    ConnectionMode = ResolveConnectionMode(ud.Device),
                     LastUsedAt = ud.LastUsedAt,
                     CreatedAt = ud.CreatedAt,
                     Settings = settings
@@ -358,6 +359,27 @@ namespace RemotePlay.Services.Device
                     existing.UserId = userId;
                 }
             }
+        }
+
+        /// <summary>
+        /// Older rows may have an empty connection_mode after the column was added with default "".
+        /// Infer PSN from psn_duid or a 64-char hex host id (DUID).
+        /// </summary>
+        private static string ResolveConnectionMode(Models.DB.PlayStation.Device device)
+        {
+            if (string.Equals(device.ConnectionMode, DeviceConnectionModes.Psn, StringComparison.OrdinalIgnoreCase))
+                return DeviceConnectionModes.Psn;
+
+            if (!string.IsNullOrWhiteSpace(device.PsnDuid))
+                return DeviceConnectionModes.Psn;
+
+            var hostId = device.HostId ?? string.Empty;
+            if (hostId.Length == 64 && hostId.All(Uri.IsHexDigit))
+                return DeviceConnectionModes.Psn;
+
+            return string.IsNullOrWhiteSpace(device.ConnectionMode)
+                ? DeviceConnectionModes.Lan
+                : device.ConnectionMode;
         }
 
         private static string? NormalizeConfigValue(string? value)

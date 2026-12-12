@@ -47,7 +47,13 @@ export function DeviceCard({
   const { isMobile, isTablet } = useDevice()
   const cardRef = useRef<HTMLDivElement | null>(null)
   const dragPreviewRef = useRef<HTMLDivElement | null>(null)
-  const isOffline = consoleItem.status === 'offline'
+  // PSN remote devices store a 64-char DUID as hostId; older rows may have an empty connectionMode
+  const isPsnRemote =
+    consoleItem.connectionMode === 'PSN' ||
+    (!!consoleItem.hostId &&
+      consoleItem.hostId.length === 64 &&
+      /^[0-9a-fA-F]+$/.test(consoleItem.hostId))
+  const isOffline = !isPsnRemote && consoleItem.status === 'offline'
   const isRegistered = consoleItem.isRegistered
   const isActionDisabled = isRegistered && isOffline
 
@@ -207,19 +213,25 @@ export function DeviceCard({
         
         {/* 状态指示器 - 根据设备状态动态显示 */}
         <div className="flex items-center justify-center gap-2 mt-2">
-          {consoleItem.status === 'available' && (
+          {isPsnRemote && (
+            <div className="flex items-center gap-1.5 px-3 py-1 bg-blue-50 dark:bg-blue-900/30 rounded-full border border-blue-200 dark:border-blue-800">
+              <span className="w-2 h-2 bg-blue-500 dark:bg-blue-400 rounded-full"></span>
+              <span className="text-blue-700 dark:text-blue-400 text-xs font-medium">{t('devices.console.status.remote')}</span>
+            </div>
+          )}
+          {!isPsnRemote && consoleItem.status === 'available' && (
             <div className="flex items-center gap-1.5 px-3 py-1 bg-green-50 dark:bg-green-900/30 rounded-full border border-green-200 dark:border-green-800">
               <span className="w-2 h-2 bg-green-500 dark:bg-green-400 rounded-full animate-pulse"></span>
               <span className="text-green-700 dark:text-green-400 text-xs font-medium">{t('devices.console.status.online')}</span>
             </div>
           )}
-          {consoleItem.status === 'standby' && (
+          {!isPsnRemote && consoleItem.status === 'standby' && (
             <div className="flex items-center gap-1.5 px-3 py-1 bg-yellow-50 dark:bg-yellow-900/30 rounded-full border border-yellow-200 dark:border-yellow-800">
               <span className="w-2 h-2 bg-yellow-500 dark:bg-yellow-400 rounded-full animate-pulse"></span>
               <span className="text-yellow-700 dark:text-yellow-400 text-xs font-medium">{t('devices.console.status.standby')}</span>
             </div>
           )}
-          {consoleItem.status === 'offline' && (
+          {isOffline && (
             <div className="flex items-center gap-1.5 px-3 py-1 bg-gray-50 dark:bg-gray-800 rounded-full border border-gray-200 dark:border-gray-700">
               <span className="w-2 h-2 bg-gray-400 dark:bg-gray-500 rounded-full"></span>
               <span className="text-gray-600 dark:text-gray-400 text-xs font-medium">{t('devices.console.status.offline')}</span>
@@ -237,7 +249,7 @@ export function DeviceCard({
             {consoleItem.name}
           </h3>
           <div className="space-y-1.5 min-h-[42px]">
-            {consoleItem.hostId && (
+            {consoleItem.hostId && !isPsnRemote && (
               <p className="text-gray-400 dark:text-gray-500 text-xs font-mono">
                 {consoleItem.hostId}
               </p>

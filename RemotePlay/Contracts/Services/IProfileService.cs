@@ -28,7 +28,10 @@ namespace RemotePlay.Contracts.Services
         /// <param name="redirectUrl">URL from signing in with PSN account at the login url</param>
         /// <param name="save">Save profiles to file if true</param>
         /// <returns>Created user profile or null if failed</returns>
-        Task<UserProfile?> NewUserAsync(Profiles profiles, string redirectUrl, bool save = true);
+        /// <param name="onAccountData">Optional callback receiving the raw OAuth account data (including PSN tokens) before it is reduced to a profile</param>
+        Task<UserProfile?> NewUserAsync(
+            Profiles profiles, string redirectUrl, bool save = true,
+            Action<Dictionary<string, string>>? onAccountData = null);
 
         /// <summary>
         /// Format user account data to user profile

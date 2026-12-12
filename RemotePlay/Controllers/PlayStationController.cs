@@ -6,8 +6,10 @@ using Newtonsoft.Json.Linq;
 using RemotePlay.Contracts.Services;
 using RemotePlay.Models.Base;
 using RemotePlay.Models.Context;
+using RemotePlay.Models.DB.PlayStation;
 using RemotePlay.Models.PlayStation;
 using RemotePlay.Services;
+using RemotePlay.Services.PsnRemote;
 using RemotePlay.Services.RemotePlay;
 using RemotePlay.Services.Streaming.Launch;
 using RemotePlay.Services.Streaming.Receiver;
@@ -318,7 +320,8 @@ namespace RemotePlay.Controllers
                     ErrorMessage = "设备未找到",
                     ErrorCode = ErrorCode.DeviceNotFound
                 });
-            if (_device.IpAddress == null)
+            var isPsn = string.Equals(_device.ConnectionMode, DeviceConnectionModes.Psn, StringComparison.OrdinalIgnoreCase);
+            if (!isPsn && _device.IpAddress == null)
                 return Ok(new ApiErrorResponse
                 {
                     Success = false,
@@ -391,20 +394,73 @@ namespace RemotePlay.Controllers
                     "Starting session with device bitrate settings: rawBitrate={RawBitrate} quality={Quality} → {BitrateKbps}kbps",
                     deviceSettings.Bitrate, deviceSettings.Quality, desiredLaunch.BitrateKbps);
 
-                _session = await _sessionService.StartSessionAsync(
-                    _device.IpAddress,
-                    new()
+                if (isPsn)
+                {
+                    // PSN remote: no console IP needed; connect using the PSN account recorded at bind time
+                    var psnUsername = await _rpContext.UserDevices
+                        .AsNoTracking()
+                        .Where(ud => ud.UserId == userId && ud.DeviceId == _device.Id)
+                        .Select(ud => ud.PsnUsername)
+                        .FirstOrDefaultAsync(HttpContext.RequestAborted);
+                    if (string.IsNullOrWhiteSpace(psnUsername) || string.IsNullOrWhiteSpace(_device.PsnDuid))
                     {
-                        HostId = _device.HostId,
-                        HostName = _device.HostName,
-                        HostIp = _device.IpAddress,
-                        RegistrationKey = Convert.FromHexString(_device.RegistKey ?? string.Empty),
-                        ServerKey = Convert.FromHexString(_device.RPKey ?? string.Empty),
-                        CreatedAt = DateTime.UtcNow,
-                        ExpiresAt = DateTime.UtcNow.AddDays(30)
-                    },
-                    _device.HostType,
-                    sessionOptions);
+                        return Ok(new ApiErrorResponse
+                        {
+                            Success = false,
+                            ErrorMessage = "This device has no linked PSN account, please bind it again",
+                            ErrorCode = ErrorCode.PsnLoginRequired
+                        });
+                    }
+
+                    try
+                    {
+                        _session = await _sessionService.StartPsnSessionAsync(
+                            userId,
+                            psnUsername,
+                            _device.PsnDuid,
+                            _device.HostType,
+                            _device.HostName ?? _device.PsnDuid,
+                            sessionOptions,
+                            HttpContext.RequestAborted);
+                    }
+                    catch (PsnRemoteAuthException ex)
+                    {
+                        // Use 200 + a business error code so the frontend doesn't treat 401/403 as a login expiry and log the user out
+                        return Ok(new ApiErrorResponse
+                        {
+                            Success = false,
+                            ErrorMessage = ex.Message,
+                            ErrorCode = ErrorCode.PsnLoginRequired
+                        });
+                    }
+                    catch (Exception ex) when (ex is PsnRemoteException or InvalidOperationException or NotSupportedException or TimeoutException)
+                    {
+                        _logger.LogWarning(ex, "PSN session start failed for device {DeviceId}", _device.Id);
+                        return Ok(new ApiErrorResponse
+                        {
+                            Success = false,
+                            ErrorMessage = ex.Message,
+                            ErrorCode = ErrorCode.InvalidRequest
+                        });
+                    }
+                }
+                else
+                {
+                    _session = await _sessionService.StartSessionAsync(
+                        _device.IpAddress!,
+                        new()
+                        {
+                            HostId = _device.HostId,
+                            HostName = _device.HostName,
+                            HostIp = _device.IpAddress!,
+                            RegistrationKey = Convert.FromHexString(_device.RegistKey ?? string.Empty),
+                            ServerKey = Convert.FromHexString(_device.RPKey ?? string.Empty),
+                            CreatedAt = DateTime.UtcNow,
+                            ExpiresAt = DateTime.UtcNow.AddDays(30)
+                        },
+                        _device.HostType,
+                        sessionOptions);
+                }
             }
 
             return Ok(new ApiSuccessResponse<object>
@@ -423,6 +479,8 @@ namespace RemotePlay.Controllers
         [HttpPost("stop-session")]
         public async Task<ActionResult> StopSession(Guid sessionId)
         {
+            // Once the session is closed the underlying connection is dead; the stream must be stopped too, otherwise it keeps reading from and writing to a disposed socket
+            await _streamingService.StopStreamAsync(sessionId);
             var _session = await _sessionService.StopSessionAsync(sessionId);
             return Ok(new ApiSuccessResponse<bool>
             {

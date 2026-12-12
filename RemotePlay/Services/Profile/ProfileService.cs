@@ -10,12 +10,12 @@ namespace RemotePlay.Services.Profile
     public class ProfileService : IProfileService
     {
         private readonly ILogger<ProfileService> _logger;
-        private readonly IOAuthService _oauthService;
+        private readonly IPsnAuthService _psnAuthService;
 
-        public ProfileService(ILogger<ProfileService> logger, IOAuthService oauthService)
+        public ProfileService(ILogger<ProfileService> logger, IPsnAuthService psnAuthService)
         {
             _logger = logger;
-            _oauthService = oauthService;
+            _psnAuthService = psnAuthService;
         }
 
         /// <summary>
@@ -121,7 +121,9 @@ namespace RemotePlay.Services.Profile
         /// <param name="redirectUrl">URL from signing in with PSN account at the login url</param>
         /// <param name="save">Save profiles to file if true</param>
         /// <returns>Created user profile or null if failed</returns>
-        public async Task<UserProfile?> NewUserAsync(Profiles profiles, string redirectUrl, bool save = true)
+        public async Task<UserProfile?> NewUserAsync(
+            Profiles profiles, string redirectUrl, bool save = true,
+            Action<Dictionary<string, string>>? onAccountData = null)
         {
             try
             {
@@ -136,12 +138,15 @@ namespace RemotePlay.Services.Profile
 
                 _logger.LogInformation("Creating new user from redirect URL");
 
-                var accountData = await _oauthService.GetUserAccountAsync(redirectUrl);
+                var accountData = await _psnAuthService.GetUserAccountAsync(redirectUrl);
                 if (accountData == null)
                 {
                     _logger.LogError("Failed to get user account data");
                     return null;
                 }
+
+                // Lets the caller take what it needs from the OAuth result (e.g. PSN tokens); the authorization code can only be exchanged once
+                onAccountData?.Invoke(accountData);
 
                 var profile = FormatUserAccount(accountData);
                 if (profile == null)
@@ -221,7 +226,7 @@ namespace RemotePlay.Services.Profile
         /// <returns>Login URL for PSN authentication</returns>
         public string GetLoginUrl(string? redirectUri = null)
         {
-            return _oauthService.GetLoginUrl(redirectUri);
+            return _psnAuthService.GetLoginUrl(redirectUri);
         }
     }
 }

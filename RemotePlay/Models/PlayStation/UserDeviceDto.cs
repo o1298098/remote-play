@@ -13,6 +13,8 @@ namespace RemotePlay.Models.PlayStation
         public string? SystemVersion { get; set; }
         public bool IsRegistered { get; set; }
         public string? Status { get; set; }
+        /// <summary>Connection mode: LAN or PSN</summary>
+        public string ConnectionMode { get; set; } = "LAN";
         public DateTime? LastUsedAt { get; set; }
         public DateTime CreatedAt { get; set; }
         public DeviceStreamingSettings Settings { get; set; } = new();

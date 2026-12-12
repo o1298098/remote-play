@@ -1,4 +1,6 @@
-﻿using System.Threading.Tasks;
+using System.Net.Sockets;
+using System.Text.Json.Serialization;
+using System.Threading.Tasks;
 
 namespace RemotePlay.Models.PlayStation
 {
@@ -44,6 +46,13 @@ namespace RemotePlay.Models.PlayStation
         public long RttUs { get; set; } = 10952;  // RTT in microseconds, Chiaki 实测值
         public int MtuIn { get; set; } = 1454;    // MTU IN, default 1454
         public int MtuOut { get; set; } = 1454;   // MTU OUT, default 1454
+
+        /// <summary>Whether the session connects through PSN remote (streaming then uses the hole-punched data socket instead of connecting to the console IP directly)</summary>
+        public bool IsPsn { get; set; }
+
+        /// <summary>For PSN remote connections, the data channel socket that has been hole-punched and connected to the console; the streaming layer uses it directly</summary>
+        [JsonIgnore]
+        public Socket? PsnDataSocket { get; set; }
 
         // 会话就绪信号：收到并存储 SessionId 后置为完成
         public TaskCompletionSource<bool> SessionReady { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);

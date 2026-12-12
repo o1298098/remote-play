@@ -158,7 +158,8 @@
       "status": {
         "online": "Online",
         "offline": "Offline",
-        "standby": "Standby"
+        "standby": "Standby",
+        "remote": "PSN Remote"
       },
       "available": "Available: standby on",
       "readyToPlay": "Ready to play",
@@ -557,6 +558,41 @@
         "manualIpHint": "If you know the device IP address, you can enter it directly to connect",
         "unknownType": "Unknown Type"
       },
+      "remote": {
+        "tabLocal": "Local Network",
+        "tabRemote": "PSN Remote",
+        "loginTitle": "Sign in to PSN to connect remotely",
+        "loginHint": "Remote connection finds your console through your PSN account, so it doesn't need to be on the same network.",
+        "loginButton": "Sign in to PSN",
+        "pasteTitle": "After signing in in the new tab, copy the full URL from the address bar (containing the code= parameter), then switch back to this page and it will be detected automatically. You can also paste it below manually",
+        "loading": "Loading consoles...",
+        "account": "Account: {{name}}",
+        "refresh": "Refresh",
+        "switchAccount": "Switch Account",
+        "noDevices": "No consoles found",
+        "noDevicesHint": "Make sure the console is signed in to this PSN account and Remote Play is enabled in its settings",
+        "remotePlayEnabled": "Remote Play enabled",
+        "remotePlayDisabled": "Remote Play disabled",
+        "selectedHint": "Remote connection needs no PIN and no separate registration: your PSN account registers with the console automatically on every connection. Remote streaming is still under development, so a bound console only shows up in the device list for now.",
+        "bind": {
+          "button": "Bind this console",
+          "success": "Console bound",
+          "successHint": "The console was added to your device list (PSN remote)",
+          "failed": "Failed to bind console"
+        },
+        "probe": {
+          "button": "Test connection",
+          "running": "Testing… (up to 2 min)",
+          "wakeWarning": "This starts a real PSN session and may wake the console from standby.",
+          "success": "Connection test passed",
+          "failed": "Connection test failed"
+        },
+        "errors": {
+          "loadFailed": "Failed to load PSN consoles",
+          "notAuthorized": "Remote connection not authorized",
+          "notAuthorizedHint": "Signed in, but the permissions required for remote connection are missing. Please sign in again"
+        }
+      },
       "bind": {
         "deviceName": "Device Name",
         "deviceNamePlaceholder": "Give your device a name",
@@ -623,6 +659,12 @@
     }
   },
   "streaming": {
+    "controllerMapping": {
+      "open": "Controller mapping",
+      "title": "Controller mapping",
+      "description": "Click a button on the controller, then press a key or mouse button. Changes apply immediately without leaving the stream.",
+      "done": "Done"
+    },
     "monitor": {
       "enable": "Enable monitoring",
       "disable": "Disable monitoring",
@@ -677,6 +719,7 @@
         "waitingReadyWithTime": "Waiting for device to be ready... ({{seconds}}s)",
         "connecting": "Connecting...",
         "creatingSession": "Creating session...",
+        "connectingPsn": "Connecting to the console through PSN (a console in standby will be woken up; this can take a minute or two)...",
         "connected": "Connected",
         "failed": "Connection failed"
       },

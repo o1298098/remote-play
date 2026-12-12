@@ -1,4 +1,4 @@
-﻿using System.ComponentModel.DataAnnotations;
+using System.ComponentModel.DataAnnotations;
 using System.ComponentModel.DataAnnotations.Schema;
 
 namespace RemotePlay.Models.DB.Auth
@@ -30,6 +30,13 @@ namespace RemotePlay.Models.DB.Auth
         [Column("device_type")]
         [MaxLength(50)]
         public string? DeviceType { get; set; }
+
+        /// <summary>
+        /// PSN account used for PSN remote connections (corresponds to a PSN profile already signed in on this system). Empty for LAN devices.
+        /// </summary>
+        [Column("psn_username")]
+        [MaxLength(100)]
+        public string? PsnUsername { get; set; }
 
         [Column("is_default")]
         public bool IsDefault { get; set; } = false;

@@ -57,6 +57,9 @@ namespace RemotePlay.Models.Base
         DeviceWakeFailed = 5006,
         DeviceSettingsLoadFailed = 5007,
         DeviceSettingsSaveFailed = 5008,
+
+        // PSN remote streaming errors (5100-5199)
+        PsnLoginRequired = 5101,
         
         // 控制器相关错误 (6000-6999)
         ControllerNotConnected = 6001,

@@ -447,13 +447,18 @@ namespace RemotePlay.Controllers
                 }
                 
                 // AutoStartStream 在 SESSION_READY 后异步启动；trickle ICE 后前端会更快打到 connect，需短暂等待
-                var stream = await WaitForStreamAsync(sessionGuid, TimeSpan.FromSeconds(20));
+                // PSN remote connections must set up the data channel first, which is much slower than LAN, so wait longer
+                var remoteSession = await _streamingService.GetSessionAsync(sessionGuid);
+                var streamWait = remoteSession?.IsPsn == true ? TimeSpan.FromSeconds(90) : TimeSpan.FromSeconds(20);
+                var stream = await WaitForStreamAsync(sessionGuid, streamWait);
                 if (stream == null)
                 {
                     return NotFound(new ApiErrorResponse
                     {
                         Success = false,
-                        ErrorMessage = "远程播放流不存在"
+                        ErrorMessage = remoteSession?.IsPsn == true
+                            ? "Failed to establish the remote connection to the console, the session has been closed"
+                            : "远程播放流不存在"
                     });
                 }
                 
@@ -713,6 +718,13 @@ namespace RemotePlay.Controllers
                 if (stream != null)
                 {
                     return stream;
+                }
+
+                // The session was closed while waiting (e.g. the PSN data channel failed): no stream will ever appear, fail fast
+                if (await _streamingService.GetSessionAsync(sessionId) == null)
+                {
+                    _logger.LogWarning("Remote Play session {SessionId} closed while waiting for its stream", sessionId);
+                    return null;
                 }
 
                 await Task.Delay(delayMs);

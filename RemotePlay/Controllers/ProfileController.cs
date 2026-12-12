@@ -3,7 +3,10 @@ using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Configuration;
 using RemotePlay.Contracts.Services;
 using RemotePlay.Models.Base;
+using RemotePlay.Models.PlayStation;
 using RemotePlay.Models.Profile;
+using System.Globalization;
+using System.Security.Claims;
 
 namespace RemotePlay.Controllers
 {
@@ -15,11 +18,14 @@ namespace RemotePlay.Controllers
     public class ProfileController : ControllerBase
     {
         private readonly IProfileService _profileService;
+        private readonly IPsnRemoteService _psnRemoteService;
         private readonly ILogger<ProfileController> _logger;
 
-        public ProfileController(IProfileService profileService, ILogger<ProfileController> logger)
+        public ProfileController(
+            IProfileService profileService, IPsnRemoteService psnRemoteService, ILogger<ProfileController> logger)
         {
             _profileService = profileService;
+            _psnRemoteService = psnRemoteService;
             _logger = logger;
         }
 
@@ -102,10 +108,22 @@ namespace RemotePlay.Controllers
         /// <param name="request">Request containing redirect URL</param>
         /// <returns>Created user profile</returns>
         [HttpPost("new-user")]
-        public async Task<ActionResult<ResponseModel>> NewUser([FromBody] NewUserRequest request)
+        [Authorize]
+        public async Task<ActionResult<ResponseModel>> NewUser([FromBody] NewUserRequest request, CancellationToken cancellationToken)
         {
             try
             {
+                var systemUserId = User.FindFirst(ClaimTypes.NameIdentifier)?.Value;
+                if (string.IsNullOrEmpty(systemUserId))
+                {
+                    return Unauthorized(new ApiErrorResponse
+                    {
+                        Success = false,
+                        ErrorMessage = "Unauthorized",
+                        ErrorCode = ErrorCode.Unauthorized
+                    });
+                }
+
                 if (string.IsNullOrEmpty(request.RedirectUrl))
                 {
                     return BadRequest(new ApiErrorResponse
@@ -117,7 +135,27 @@ namespace RemotePlay.Controllers
                 }
 
                 var profiles = await _profileService.LoadAsync(request.ProfilePath ?? string.Empty);
-                var userProfile = await _profileService.NewUserAsync(profiles, request.RedirectUrl, request.Save);
+
+                // The authorization code can only be exchanged once, so capture the PSN tokens from this exchange
+                PsnTokenSet? psnTokens = null;
+                var userProfile = await _profileService.NewUserAsync(
+                    profiles, request.RedirectUrl, request.Save,
+                    accountData =>
+                    {
+                        if (accountData.TryGetValue("psn_access_token", out var access)
+                            && accountData.TryGetValue("psn_refresh_token", out var refresh)
+                            && accountData.TryGetValue("psn_token_expires_at", out var expires)
+                            && !string.IsNullOrEmpty(access) && !string.IsNullOrEmpty(refresh)
+                            && DateTime.TryParse(expires, null, DateTimeStyles.RoundtripKind, out var expiresAt))
+                        {
+                            psnTokens = new PsnTokenSet
+                            {
+                                AccessToken = access,
+                                RefreshToken = refresh,
+                                ExpiresAtUtc = expiresAt.ToUniversalTime()
+                            };
+                        }
+                    });
 
                 if (userProfile == null)
                 {
@@ -129,6 +167,14 @@ namespace RemotePlay.Controllers
                     });
                 }
 
+                // Store the tokens (encrypted) in the database, keyed by system user + PSN account
+                var remoteReady = false;
+                if (psnTokens != null)
+                {
+                    await _psnRemoteService.SaveTokensAsync(systemUserId, userProfile.Name, psnTokens, cancellationToken);
+                    remoteReady = true;
+                }
+
                 return Ok(new ApiSuccessResponse<object>
                 {
                     Success = true,
@@ -137,6 +183,7 @@ namespace RemotePlay.Controllers
                         name = userProfile.Name,
                         id = userProfile.Id,
                         credentials = userProfile.Credentials,  // Add credentials for device registration
+                        remoteReady,  // Whether the tokens required for remote streaming have been stored (the tokens themselves are never sent to the frontend)
                         hosts = userProfile.Hosts.Select(h => new
                         {
                             name = h.Name,
