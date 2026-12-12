@@ -229,7 +229,6 @@ namespace RemotePlay.Services.Streaming.Receiver
                         
                         if (dataChannelKeepaliveNeeded && dataChannelAvailable)
                         {
-                            bool sent = false;
                             lock (_dataChannelLock)
                             {
                                 if (_keepaliveDataChannel != null && _dataChannelOpen)
@@ -238,7 +237,6 @@ namespace RemotePlay.Services.Streaming.Receiver
                                     {
                                         // ✅ 发送 PING (0x01)，等待前端返回 PONG (0x02)
                                         _keepaliveDataChannel.send(new byte[] { 0x01 });
-                                        sent = true;
                                         lastDataChannelKeepalive = now;
                                         _lastKeepaliveTime = now;
                                         _logger.LogDebug("📤 Sending DataChannel PING");

@@ -120,13 +120,14 @@ namespace RemotePlay.Services.Streaming.AV
                     _unitSlotsSize = unitSlotsSizeRequired;
                 }
 
+                var unitSlots = _unitSlots ?? throw new InvalidOperationException("Unit slots were not allocated");
                 for (int i = 0; i < _unitSlotsSize; i++)
                 {
-                    _unitSlots[i] = new FrameUnit();
+                    unitSlots[i] = new FrameUnit();
                 }
 
                 int frameBufSizeRequired = _unitSlotsSize * _bufStridePerUnit;
-                if (_frameBufSize < frameBufSizeRequired)
+                if (_frameBufSize < frameBufSizeRequired || _frameBuf == null)
                 {
                     _frameBuf = new byte[frameBufSizeRequired + VIDEO_BUFFER_PADDING_SIZE];
                     _frameBufSize = frameBufSizeRequired;
@@ -145,6 +146,14 @@ namespace RemotePlay.Services.Streaming.AV
         {
             lock (_lock)
             {
+                var unitSlots = _unitSlots;
+                var frameBuf = _frameBuf;
+                if (unitSlots == null || frameBuf == null)
+                {
+                    _logger?.LogError("Frame processor buffers are not allocated");
+                    return false;
+                }
+
                 if (packet.UnitIndex >= _unitSlotsSize)
                 {
                     _logger?.LogError("Packet's unit index {Index} is too high (max: {Max})", packet.UnitIndex, _unitSlotsSize);
@@ -164,7 +173,7 @@ namespace RemotePlay.Services.Streaming.AV
                     return false;
                 }
 
-                FrameUnit unit = _unitSlots[packet.UnitIndex];
+                FrameUnit unit = unitSlots[packet.UnitIndex];
                 if (unit.DataSize > 0)
                 {
                     _logger?.LogWarning("Received duplicate unit at index {Index}", packet.UnitIndex);
@@ -175,7 +184,7 @@ namespace RemotePlay.Services.Streaming.AV
                 if (!_flushed)
                 {
                     int offset = packet.UnitIndex * _bufStridePerUnit;
-                    Array.Copy(packet.Data, 0, _frameBuf, offset, packet.Data.Length);
+                    Array.Copy(packet.Data, 0, frameBuf, offset, packet.Data.Length);
                 }
 
                 if (packet.UnitIndex < _unitsSourceExpected)
@@ -208,7 +217,9 @@ namespace RemotePlay.Services.Streaming.AV
 
             lock (_lock)
             {
-                if (_unitsSourceExpected == 0 || _flushed)
+                var unitSlots = _unitSlots;
+                var frameBuf = _frameBuf;
+                if (_unitsSourceExpected == 0 || _flushed || unitSlots == null || frameBuf == null)
                 {
                     _lastFlushResult = FlushResult.Failed;
                     return FlushResult.Failed;
@@ -232,7 +243,7 @@ namespace RemotePlay.Services.Streaming.AV
 
                 for (int i = 0; i < _unitsSourceExpected; i++)
                 {
-                    FrameUnit unit = _unitSlots[i];
+                    FrameUnit unit = unitSlots[i];
                     if (unit.DataSize == 0)
                     {
                         _logger?.LogWarning("Missing unit {Index}", i);
@@ -249,7 +260,7 @@ namespace RemotePlay.Services.Streaming.AV
                     int partSize = unit.DataSize - 2;
                     int offset = i * _bufStridePerUnit;
                     byte[] part = new byte[partSize];
-                    Array.Copy(_frameBuf, offset + 2, part, 0, partSize);
+                    Array.Copy(frameBuf, offset + 2, part, 0, partSize);
                     frameParts.Add(part);
                     totalSize += partSize;
                 }
@@ -282,6 +293,11 @@ namespace RemotePlay.Services.Streaming.AV
         /// </summary>
         private bool TryFecRecovery()
         {
+            var unitSlots = _unitSlots;
+            var frameBuf = _frameBuf;
+            if (unitSlots == null || frameBuf == null)
+                return false;
+
             _logger?.LogInformation("Frame Processor received {SourceReceived}+{FecReceived} / {SourceExpected}+{FecExpected} units, attempting FEC",
                 _unitsSourceReceived, _unitsFecReceived, _unitsSourceExpected, _unitsFecExpected);
 
@@ -290,7 +306,7 @@ namespace RemotePlay.Services.Streaming.AV
 
             for (int i = 0; i < _unitsSourceExpected + _unitsFecExpected; i++)
             {
-                FrameUnit slot = _unitSlots[i];
+                FrameUnit slot = unitSlots[i];
                 if (slot.DataSize == 0)
                 {
                     erasures.Add(i);
@@ -307,11 +323,11 @@ namespace RemotePlay.Services.Streaming.AV
             var packets = new List<byte[]>(_unitSlotsSize);
             for (int i = 0; i < _unitSlotsSize; i++)
             {
-                if (_unitSlots[i].DataSize > 0)
+                if (unitSlots[i].DataSize > 0)
                 {
                     int offset = i * _bufStridePerUnit;
                     byte[] data = new byte[_bufSizePerUnit];
-                    Array.Copy(_frameBuf, offset, data, 0, _bufSizePerUnit);
+                    Array.Copy(frameBuf, offset, data, 0, _bufSizePerUnit);
                     packets.Add(data);
                 }
                 else
@@ -337,16 +353,16 @@ namespace RemotePlay.Services.Streaming.AV
                         continue;
                     }
 
-                    bool wasMissing = _unitSlots[i].DataSize == 0;
+                    bool wasMissing = unitSlots[i].DataSize == 0;
                     int offset = i * _bufStridePerUnit;
                     int copyLen = Math.Min(restored.Length, _bufSizePerUnit);
-                    Array.Clear(_frameBuf, offset, _bufStridePerUnit);
-                    Array.Copy(restored, 0, _frameBuf, offset, copyLen);
+                    Array.Clear(frameBuf, offset, _bufStridePerUnit);
+                    Array.Copy(restored, 0, frameBuf, offset, copyLen);
 
                     if (i < _unitsSourceExpected)
                     {
-                        FrameUnit slot = _unitSlots[i];
-                        ushort padding = (ushort)((_frameBuf[offset] << 8) | _frameBuf[offset + 1]);
+                        FrameUnit slot = unitSlots[i];
+                        ushort padding = (ushort)((frameBuf[offset] << 8) | frameBuf[offset + 1]);
                         if (padding >= _bufSizePerUnit)
                         {
                             _logger?.LogError(
@@ -363,7 +379,7 @@ namespace RemotePlay.Services.Streaming.AV
                     }
                     else if (wasMissing)
                     {
-                        _unitSlots[i].DataSize = _bufSizePerUnit;
+                        unitSlots[i].DataSize = _bufSizePerUnit;
                         _unitsFecReceived++;
                     }
                 }

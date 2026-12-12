@@ -60,6 +60,13 @@ namespace RemotePlay.Models.Base
 
         // PSN remote streaming errors (5100-5199)
         PsnLoginRequired = 5101,
+        PsnBusy = 5102,
+        PsnConsoleBusy = 5103,
+        PsnConnectFailed = 5104,
+        PsnCancelled = 5105,
+        PsnConsoleUnreachable = 5106,
+        /// <summary>PS5 Remote Play server crashed (RP-Application-Reason 0x80108b15); sleep/wake or reboot required.</summary>
+        PsnConsoleRpCrashed = 5107,
         
         // 控制器相关错误 (6000-6999)
         ControllerNotConnected = 6001,

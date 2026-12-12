@@ -38,8 +38,10 @@ namespace RemotePlay.Services.Streaming.AV
         private const int REFERENCE_CHAIN_TIMEOUT_MS = 300; // ✅ 缩短超时时间到300ms，更快恢复
         
         // ✅ 修复问题2：使用独立的计数器，避免逻辑冲突
-        private int _consecutiveDroppedFrames = 0; // 连续被丢弃的帧数（真正丢弃时才增加）
-        private int _consecutiveBypassAttempts = 0; // 连续允许解码的尝试次数（允许解码时增加）
+#pragma warning disable CS0414 // reserved for consecutive drop / bypass heuristics
+        private int _consecutiveDroppedFrames = 0;
+        private int _consecutiveBypassAttempts = 0;
+#pragma warning restore CS0414
         private const int MAX_CONSECUTIVE_DROPPED = 2; // 最多连续丢弃2帧，之后强制尝试解码
         private const int MAX_CONSECUTIVE_BYPASS = 5; // 最多连续尝试5次，之后标记为断裂
         
@@ -162,7 +164,7 @@ namespace RemotePlay.Services.Streaming.AV
         /// <summary>
         /// 设置视频 profiles
         /// </summary>
-        public void SetStreamInfo(VideoProfile[] profiles)
+        public void SetStreamInfo(VideoProfile[]? profiles)
         {
             lock (_lock)
             {

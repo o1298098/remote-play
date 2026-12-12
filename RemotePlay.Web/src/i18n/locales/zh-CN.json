@@ -63,6 +63,12 @@
       "5006": "唤醒失败",
       "5007": "加载设备设置失败",
       "5008": "保存设备设置失败",
+      "5101": "PSN 登录已过期，请重新登录后再试",
+      "5102": "上一路 PSN 连接还在清理，请稍后再试",
+      "5103": "主机正被其他远程会话占用，请稍后再试",
+      "5104": "无法通过 PSN 连接主机，请确认已开启远程游玩且网络正常后重试",
+      "5105": "已取消连接",
+      "5106": "无法联系到主机。请确认主机已开机或待机联网，并允许从网络开机",
       "6001": "控制器未连接",
       "6002": "控制器连接失败",
       "6003": "控制器启动失败",
@@ -73,7 +79,8 @@
       "8001": "延时统计服务未启用",
       "8002": "未找到该会话的延时统计",
       "8003": "获取延时统计失败",
-      "8004": "记录接收时间失败"
+      "8004": "记录接收时间失败",
+      "5107": "主机端远程游玩服务已崩溃，请将主机进入待机后再唤醒，或重启主机后重试"
     }
   },
   "auth": {
@@ -436,11 +443,11 @@
         "DPAD_DOWN": "方向键 下",
         "DPAD_LEFT": "方向键 左",
         "DPAD_RIGHT": "方向键 右",
-      "OPTIONS": "选项键",
-      "SHARE": "分享键",
-      "TOUCHPAD": "触摸板",
-      "PS": "PS键"
-    },
+        "OPTIONS": "选项键",
+        "SHARE": "分享键",
+        "TOUCHPAD": "触摸板",
+        "PS": "PS键"
+      },
       "mouseButtons": {
         "0": "鼠标左键",
         "1": "鼠标中键",
@@ -662,7 +669,7 @@
     "controllerMapping": {
       "open": "手柄映射",
       "title": "手柄映射",
-      "description": "点击手柄按键后按下键盘或鼠标完成映射，改完立即生效，无需退出串流",
+      "description": "点击手柄按键后按下键盘或鼠标完成映射",
       "done": "完成"
     },
     "monitor": {
@@ -719,7 +726,18 @@
         "waitingReadyWithTime": "等待设备就绪... ({{seconds}}秒)",
         "connecting": "正在连接...",
         "creatingSession": "正在创建会话...",
-        "connectingPsn": "正在通过 PSN 连接主机（待机的主机会被唤醒，可能需要一两分钟）...",
+        "connectingPsn": "正在通过 PSN 连接主机...",
+        "psnProgress": {
+          "token": "正在验证 PSN 账号...",
+          "push": "正在连接 PSN 推送服务...",
+          "session": "正在创建远程会话...",
+          "wake": "正在唤醒主机并等待加入（可能需要一两分钟）...",
+          "joined": "主机已加入，正在准备连接...",
+          "network": "正在与主机建立网络通道...",
+          "register": "正在向主机注册...",
+          "ready": "主机已就绪，即将开始串流...",
+          "stream": "正在启动音视频串流..."
+        },
         "connected": "已连接",
         "failed": "连接失败"
       },
@@ -732,6 +750,7 @@
         "connectedTitle": "连接成功",
         "connectedDescription": "视频流已连接",
         "connectFailedTitle": "连接失败",
+        "disconnectedTitle": "连接已断开",
         "controllerFailedTitle": "控制器连接失败",
         "streamFrozenTitle": "检测到画面卡顿",
         "streamFrozenDescription": "累计冻结帧 {{frozen}}，已恢复 {{recovered}} 帧，已尝试重新获取关键帧。",
@@ -754,9 +773,20 @@
         "sessionIdMissing": "无法获取会话 ID",
         "offerCreateFailed": "创建 WebRTC Offer 失败",
         "offerDataMissing": "Offer 响应格式错误：缺少数据",
-        "unknown": "未知错误"
+        "connectionFailed": "连接失败",
+        "connectionTimeout": "连接超时",
+        "sessionFailed": "会话创建失败",
+        "offerFailed": "创建连接协商失败",
+        "jsonParseFailed": "服务器响应异常，请稍后重试",
+        "psnBusy": "上一路 PSN 连接还在清理，请稍后再试",
+        "psnConsoleBusy": "主机正被其他远程会话占用，请稍后再试",
+        "psnConnectFailed": "无法通过 PSN 连接主机，请确认已开启远程游玩且网络正常后重试",
+        "psnCancelled": "已取消连接",
+        "psnUnreachable": "无法联系到主机。请确认主机已开机或待机联网，并允许从网络开机",
+        "psnLoginRequired": "PSN 登录已过期，请重新登录后再试",
+        "unknown": "未知错误",
+        "psnConsoleRpCrashed": "主机端远程游玩服务已崩溃，请将主机进入待机后再唤醒，或重启主机后重试"
       }
     }
   }
 }
-

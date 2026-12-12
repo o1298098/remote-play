@@ -42,8 +42,6 @@ namespace RemotePlay.Services.Streaming.Buffer
 
         // 配置
         private readonly int MaxFrameWaitMs = 50;          // 超时丢帧
-        private readonly int MaxOutstandingFrames = 2;    // 最大未完成帧数
-        private readonly int MaxPacketsPerFrame = 128;    // 单帧最大包数
 
         public FrameAssembler(ILogger<FrameAssembler> logger)
         {

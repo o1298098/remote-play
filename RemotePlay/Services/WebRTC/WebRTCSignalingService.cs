@@ -883,16 +883,14 @@ namespace RemotePlay.Services.WebRTC
                                 result.PublicIp = jsonObj["PublicIp"]?.ToString();
 
                             // 解析 IcePortMin
-                            if (jsonObj["icePortMin"] != null && jsonObj["icePortMin"].Type == JTokenType.Integer)
-                                result.IcePortMin = jsonObj["icePortMin"].Value<int>();
-                            else if (jsonObj["IcePortMin"] != null && jsonObj["IcePortMin"].Type == JTokenType.Integer)
-                                result.IcePortMin = jsonObj["IcePortMin"].Value<int>();
+                            var icePortMinToken = jsonObj["icePortMin"] ?? jsonObj["IcePortMin"];
+                            if (icePortMinToken != null && icePortMinToken.Type == JTokenType.Integer)
+                                result.IcePortMin = icePortMinToken.Value<int>();
 
                             // 解析 IcePortMax
-                            if (jsonObj["icePortMax"] != null && jsonObj["icePortMax"].Type == JTokenType.Integer)
-                                result.IcePortMax = jsonObj["icePortMax"].Value<int>();
-                            else if (jsonObj["IcePortMax"] != null && jsonObj["IcePortMax"].Type == JTokenType.Integer)
-                                result.IcePortMax = jsonObj["IcePortMax"].Value<int>();
+                            var icePortMaxToken = jsonObj["icePortMax"] ?? jsonObj["IcePortMax"];
+                            if (icePortMaxToken != null && icePortMaxToken.Type == JTokenType.Integer)
+                                result.IcePortMax = icePortMaxToken.Value<int>();
 
                             // 解析 TurnServers
                             var serversToken = jsonObj["turnServers"] ?? jsonObj["TurnServers"] ?? jsonObj["servers"];

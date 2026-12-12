@@ -395,13 +395,18 @@ namespace RemotePlay.Services.Streaming.Receiver
                             if (_stereoOpusEncoder == null || _stereoEncoderSampleRate != _audioSampleRate)
                             {
                                 _stereoOpusEncoder?.Dispose();
-                                _stereoOpusEncoder = new OpusEncoder(_audioSampleRate, 2, OpusApplication.OPUS_APPLICATION_AUDIO);
+                                _stereoOpusEncoder = OpusCodecFactory.CreateEncoder(
+                                    _audioSampleRate, 2, OpusApplication.OPUS_APPLICATION_AUDIO);
                                 _stereoEncoderSampleRate = _audioSampleRate;
                                 _stereoOpusEncoder.Bitrate = Math.Min(256000, _audioSampleRate * 4);
                                 _logger.LogInformation("✅ Audio downmix: initialized stereo Opus encoder {Rate}Hz / 2ch", _audioSampleRate);
                             }
 
-                            encodedBytes = _stereoOpusEncoder.Encode(stereoSamplesBuffer, 0, stereoSamples, encodeBuffer, 0, encodeBuffer.Length);
+                            encodedBytes = _stereoOpusEncoder.Encode(
+                                stereoSamplesBuffer.AsSpan(0, stereoSamples),
+                                stereoSamples,
+                                encodeBuffer.AsSpan(),
+                                encodeBuffer.Length);
                         }
 
                         if (encodedBytes <= 0)

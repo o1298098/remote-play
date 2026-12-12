@@ -21,7 +21,7 @@ namespace RemotePlay.Services.Streaming.Pipeline
     public sealed class OutputPipeline : IDisposable
     {
         private readonly ILogger<OutputPipeline> _logger;
-        private volatile IAVReceiver _receiver;
+        private volatile IAVReceiver? _receiver;
         private readonly Channel<ProcessedFrame> _videoChannel;
         private readonly Channel<ProcessedFrame> _audioChannel;
         private readonly CancellationTokenSource _cts = new();
@@ -158,14 +158,20 @@ namespace RemotePlay.Services.Streaming.Pipeline
                         }
 
                         // 根据是否为关键帧选择发送方式
-                        if (frame.IsKeyFrame && _receiver is WebRTCReceiver webrtcReceiver)
+                        var receiver = _receiver;
+                        if (receiver is null)
+                        {
+                            continue;
+                        }
+
+                        if (frame.IsKeyFrame && receiver is WebRTCReceiver webrtcReceiver)
                         {
                             webrtcReceiver.OnVideoPacketPriority(packetData);
                             Interlocked.Increment(ref _priorityFramesSent);
                         }
                         else
                         {
-                            _receiver.OnVideoPacket(packetData);
+                            receiver.OnVideoPacket(packetData);
                         }
 
                         Interlocked.Increment(ref _videoFramesSent);
@@ -207,7 +213,13 @@ namespace RemotePlay.Services.Streaming.Pipeline
                         packetData[0] = (byte)HeaderType.AUDIO;
                         Array.Copy(frame.Data, 0, packetData, 1, frame.Data.Length);
 
-                        _receiver.OnAudioPacket(packetData);
+                        var receiver = _receiver;
+                        if (receiver is null)
+                        {
+                            continue;
+                        }
+
+                        receiver.OnAudioPacket(packetData);
                         Interlocked.Increment(ref _audioFramesSent);
                     }
                     catch (Exception ex)

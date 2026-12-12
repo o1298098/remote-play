@@ -78,7 +78,7 @@ namespace RemotePlay.Services.Streaming.Receiver
         private int _sendingAudioChannels = 2; // 实际发送到浏览器的声道数
         private bool _forceStereoDownmix = false;
         private readonly object _opusEncoderLock = new object();
-        private OpusEncoder? _stereoOpusEncoder;
+        private IOpusEncoder? _stereoOpusEncoder;
         private int _stereoEncoderSampleRate = 48000;
         private byte[] _opusEncodeBuffer = new byte[4096];
         

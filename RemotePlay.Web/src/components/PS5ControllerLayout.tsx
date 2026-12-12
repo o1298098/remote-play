@@ -1,5 +1,5 @@
 import { useTranslation } from 'react-i18next'
-import { useRef, useEffect, useState } from 'react'
+import { useRef, useEffect, useState, type ReactNode } from 'react'
 import {
   type ControllerButton,
   type ButtonMapping,
@@ -21,6 +21,8 @@ interface PS5ControllerLayoutProps {
   leftStickListening: StickDirection | null
   /** Smaller layout without tip cards; for overlays that must fit one viewport */
   compact?: boolean
+  /** Footer actions rendered beside the compact left-stick row */
+  compactActions?: ReactNode
 }
 
 interface ButtonPosition {
@@ -96,6 +98,7 @@ export function PS5ControllerLayout({
   isListening,
   leftStickListening,
   compact = false,
+  compactActions,
 }: PS5ControllerLayoutProps) {
   const { t, i18n } = useTranslation()
   const { isMobile, isTablet } = useDevice()
@@ -290,8 +293,8 @@ export function PS5ControllerLayout({
   // 根据设备类型调整尺寸；compact 用于串流浮层，避免出现滚动条
   const controllerWidth = compact
     ? isMobile
-      ? 260
-      : 360
+      ? 240
+      : 300
     : isMobile
       ? 300
       : isTablet
@@ -299,16 +302,16 @@ export function PS5ControllerLayout({
         : 500
   const controllerHeight = compact
     ? isMobile
-      ? 156
-      : 216
+      ? 144
+      : 180
     : isMobile
       ? 180
       : isTablet
         ? 240
         : 300
-  const labelColumnWidth = compact ? (isMobile ? 88 : 110) : isMobile ? 100 : isTablet ? 120 : 140
-  const labelListStartY = compact ? 48 : LABEL_LIST_START_Y
-  const labelItemHeight = compact ? 32 : LABEL_ITEM_HEIGHT
+  const labelColumnWidth = compact ? (isMobile ? 80 : 100) : isMobile ? 100 : isTablet ? 120 : 140
+  const labelListStartY = compact ? 28 : LABEL_LIST_START_Y
+  const labelItemHeight = compact ? 28 : LABEL_ITEM_HEIGHT
   const maxColumnLength = Math.max(LEFT_BUTTONS.length, RIGHT_BUTTONS.length)
   const totalHeight = labelListStartY + maxColumnLength * labelItemHeight
 
@@ -316,12 +319,15 @@ export function PS5ControllerLayout({
     <div
       className={cn(
         'w-full mx-auto relative rounded-lg',
-        compact ? 'max-w-4xl p-1 sm:p-2' : 'max-w-6xl p-2 sm:p-4 md:p-6'
+        compact ? 'max-w-3xl p-0' : 'max-w-6xl p-2 sm:p-4 md:p-6'
       )}
     >
       <div
         ref={containerRef}
-        className={`relative flex ${isMobile ? 'flex-col gap-3' : compact ? 'gap-3 md:gap-5' : 'gap-4 md:gap-8'} items-start justify-center`}
+        className={cn(
+          'relative flex justify-center',
+          isMobile ? 'flex-col gap-3 items-start' : compact ? 'gap-2 md:gap-4 items-center' : 'gap-4 md:gap-8 items-start'
+        )}
         style={{ minHeight: `${Math.max(controllerHeight, totalHeight)}px` }}
       >
         {layoutPositions && (
@@ -465,35 +471,44 @@ export function PS5ControllerLayout({
       </div>
 
       {compact ? (
-        <div className="mt-2 grid grid-cols-4 gap-1.5" style={{ zIndex: 3 }}>
-          {LEFT_STICK_DIRECTIONS.map((direction) => {
-            const isActive = leftStickListening === direction
-            const hasMapping = Boolean(leftStickMapping[direction])
-            const display = getLeftStickDisplay(direction)
-            return (
-              <button
-                key={direction}
-                type="button"
-                onClick={() => onLeftStickDirectionClick(direction)}
-                className={cn(
-                  'rounded-md border px-2 py-1.5 text-left transition-colors',
-                  isActive
-                    ? 'border-blue-400 bg-blue-500/20'
-                    : 'border-white/15 bg-white/5 hover:border-blue-400/60 hover:bg-white/10'
-                )}
-              >
-                <div className="text-[10px] text-white/60">{getLeftStickDirectionLabel(direction)}</div>
-                <div
+        <div
+          className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-white/10 pt-2"
+          style={{ zIndex: 3 }}
+        >
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="mr-1 text-[10px] uppercase tracking-wide text-white/45">
+              {t('devices.controllerMapping.leftStick.title')}
+            </span>
+            {LEFT_STICK_DIRECTIONS.map((direction) => {
+              const isActive = leftStickListening === direction
+              const hasMapping = Boolean(leftStickMapping[direction])
+              const display = getLeftStickDisplay(direction)
+              return (
+                <button
+                  key={direction}
+                  type="button"
+                  onClick={() => onLeftStickDirectionClick(direction)}
                   className={cn(
-                    'text-xs font-semibold truncate',
-                    isActive || hasMapping ? 'text-blue-300' : 'text-white/40'
+                    'inline-flex h-7 items-center gap-1 rounded-md border px-2 text-xs transition-colors',
+                    isActive
+                      ? 'border-blue-400 bg-blue-500/20 text-blue-200'
+                      : 'border-white/15 bg-white/5 text-white/80 hover:border-blue-400/60 hover:bg-white/10'
                   )}
                 >
-                  {isActive ? t('devices.controllerMapping.listening') : display}
-                </div>
-              </button>
-            )
-          })}
+                  <span className="text-white/50">{getLeftStickDirectionLabel(direction)}</span>
+                  <span
+                    className={cn(
+                      'font-semibold',
+                      isActive || hasMapping ? 'text-blue-300' : 'text-white/35'
+                    )}
+                  >
+                    {isActive ? '…' : display}
+                  </span>
+                </button>
+              )
+            })}
+          </div>
+          {compactActions ? <div className="flex items-center gap-2">{compactActions}</div> : null}
         </div>
       ) : (
         <div className={`mt-4 sm:mt-6 md:mt-8 grid grid-cols-1 ${isMobile ? '' : 'lg:grid-cols-2'} gap-3 sm:gap-4`} style={{ zIndex: 3 }}>

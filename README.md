@@ -9,6 +9,7 @@ PSRP is a self-hosted solution that allows you to stream and play PlayStation ga
 |---------|-------------|
 | **Gamepad Support** | Support for physical gamepads/joysticks, virtual touch controller for mobile devices, and customizable keyboard-to-controller mapping |
 | **Console Registration** | Easy registration of your PlayStation console using PIN code, with automatic device discovery |
+| **PSN Remote Connect** | Stream a PS5 over the Internet via PSN (no LAN required); PSN tokens are encrypted and stored per user in the database |
 | **Mobile Adaptation** | Optimized mobile experience with touch-based virtual controller and responsive UI design |
 
 ## UI Preview
@@ -149,20 +150,36 @@ volumes:
    - Configure WebRTC settings (Public IP, ICE port range) if needed
    - Configure TURN servers for better connectivity in complex network environments
 
-5. **Register your PlayStation console**:
+5. **Register your PlayStation console** (LAN):
    - Open the web interface
-   - Click "Add Device" to discover your PlayStation console
-   - Enter the PIN code shown on your PlayStation screen
-   - Your console will be registered and ready to use
+   - Click "Add Device" → **Local Network**
+   - Discover the console and enter the PIN shown on the PlayStation screen
+   - The backend must be on the same LAN as the console (macvlan in the compose sample)
+
+6. **Or bind a PS5 via PSN Remote Connect** (Internet):
+   - Click "Add Device" → **PSN Remote**
+   - Sign in to PSN in the opened tab, then paste the redirect URL back into PSRP (or allow clipboard access)
+   - Select a PS5 and bind it — no PIN and no shared LAN with the console are required
+   - Start streaming from the device list; waking a standby console may take one to two minutes
+
+### PSN Remote Connect
+
+Use this when the server and your PS5 are **not on the same LAN** (for example, the server is in the cloud and the console is at home). PS5 only for now.
+
+**Before you start**
+- Sign in to the matching PSN account on the console and enable Remote Play
+- If the console stays in rest mode: keep it connected to the Internet and allow power-on from the network
+- In **Settings → WebRTC Settings**, set a public IP that is reachable from the Internet, and open UDP `40200-40400` as in the compose sample (keep the same port numbers inside and outside the container)
+- Sign in to PSN again if the login expires; only one PSN stream can run at a time
 
 ### Important Notes
 
-- Ensure the `lan` network interface matches your physical network adapter
-- The backend needs to be on the same network as your PlayStation console
-- When running in containers, **`PublicIp` must be set to an address reachable by the browser** (host LAN IP or server public IP); otherwise WebRTC candidates from the backend may not be usable.
-- WebRTC and TURN server settings are now configured through the web interface (Settings page)
-- For remote access, configure port forwarding and TURN servers via the web interface
-- Change the default JWT secret before production deployment
+- Ensure the `lan` network interface matches your physical network adapter (required for LAN discovery / PIN registration)
+- For LAN streaming, the backend needs to be on the same network as your PlayStation console
+- When running in containers, **`PublicIp` must be set to an address reachable by the browser** (host LAN IP for local use, or the server’s public IP when exposing over the Internet). For **PSN Remote Connect**, use a **public IPv4**.
+- WebRTC and TURN server settings are configured through the web interface (Settings page)
+- For remote browser access, configure port forwarding and TURN servers via the web interface
+- Change the default JWT secret before production deployment (also used as a fallback for PSN token encryption unless `Security:TokenEncryptionKey` is set)
 - For bitrates above 20 Mbps, raise the UDP buffer limits on the **Linux host** (setting them inside the container has no effect), otherwise large keyframes are likely to be dropped:
   ```bash
   sudo sysctl -w net.core.rmem_max=8388608 net.core.wmem_max=8388608
@@ -183,6 +200,6 @@ Distributed under the MIT License. See `LICENSE` for details.
 
 > The PlayStation console handshake and authentication flow draws on protocol insights from the community project [pyremoteplay](https://github.com/ktnrg45/pyremoteplay).
 
-> Last updated: 2025-11-10. Feel free to open an issue if you have questions or suggestions.
+> Last updated: 2026-12-12. Feel free to open an issue if you have questions or suggestions.
 
 

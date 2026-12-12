@@ -139,9 +139,10 @@ export const streamingService = {
   /**
    * 从 Host ID 创建或获取 Remote Play Session
    */
-  startSession: async (hostId: string): Promise<ApiResponse<RemotePlaySession>> => {
+  startSession: async (hostId: string, signal?: AbortSignal): Promise<ApiResponse<RemotePlaySession>> => {
     return apiRequest<RemotePlaySession>(`/playstation/start-session?hostId=${encodeURIComponent(hostId)}`, {
       method: 'POST',
+      signal,
     })
   },
 
