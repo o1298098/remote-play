@@ -9,7 +9,9 @@ using System.Net.Sockets;
 using System.Text;
 using System.Buffers.Binary;
 using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.SignalR;
 using Microsoft.Extensions.DependencyInjection;
+using RemotePlay.Hubs;
 using RemotePlay.Services.Streaming;
 using RemotePlay.Services.Streaming.Launch;
 using RemotePlay.Services.Streaming.Senkusha;
@@ -87,7 +89,11 @@ namespace RemotePlay.Services.Session
             _logger.LogInformation("RP-Nonce: {RPNonce}", rpNonceB64);
             _logger.LogInformation("INIT Response: {InitResponse}", initResponse.Headers);
             if (string.IsNullOrEmpty(rpNonceB64))
+            {
+                if (RpApplicationReason.TryParse(initResponse.Headers, out var reason))
+                    throw new InvalidOperationException(RpApplicationReason.ToUserMessage(reason));
                 throw new InvalidOperationException("当前主机已被远程连接占用");
+            }
             var rpNonce = Convert.FromBase64String(rpNonceB64);
             //var rpNonce = Convert.FromBase64String("T81oBINui9VnsCe3kNwDZA==");
             // 3) 会话密钥派生：根据 HOST 会话密钥与 RP-Key 计算 AES Key 与 rp_iv（rp_nonce）
@@ -173,6 +179,7 @@ namespace RemotePlay.Services.Session
         private sealed class PsnSessionState
         {
             public required PsnLiveConnection Live { get; init; }
+            public required string UserId { get; init; }
             public CancellationTokenSource Cts { get; } = new();
             /// <summary>Console acknowledgement of the "switch to stream connection" request</summary>
             public TaskCompletionSource<bool> SwitchAck { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -193,8 +200,17 @@ namespace RemotePlay.Services.Session
 
             _logger.LogInformation("Starting PSN session, duid: {Duid}", duid);
 
+            // Client may leave while connecting and never call stop-session; clear orphaned PSN sessions so the process-wide lock can be reused
+            await StopAllPsnSessionsAsync(CancellationToken.None);
+
             var connector = _serviceProvider.GetRequiredService<IPsnConnector>();
-            var live = await connector.ConnectAsync(userId, psnUsername, duid, hostType, LogPsnStep, cancellationToken);
+            var live = await connector.ConnectAsync(
+                userId,
+                psnUsername,
+                duid,
+                hostType,
+                (step, success, detail) => ReportPsnConnectProgress(userId, step, success, detail),
+                cancellationToken);
             PsnRudpCtrlConnection? control = null;
             var handedOver = false;
             try
@@ -273,7 +289,7 @@ namespace RemotePlay.Services.Session
                     session.Bitrate = session.LaunchOptions.BitrateKbps.ToString(System.Globalization.CultureInfo.InvariantCulture);
 
                 control = new PsnRudpCtrlConnection(rudp, _logger);
-                var state = new PsnSessionState { Live = live };
+                var state = new PsnSessionState { Live = live, UserId = userId };
                 _sessions[session.Id] = (session, control, cipher);
                 _psnStates[session.Id] = state;
                 handedOver = true;
@@ -292,8 +308,14 @@ namespace RemotePlay.Services.Session
                 _autoConnectControllerFlags[session.Id] = options.AutoConnectController;
                 control.Start();
                 _ = Task.Run(() => ReceiveLoopAsync(session.Id, control, cipher, CancellationToken.None));
+
+                // Wait for data-channel punch + switch-to-stream + StartStream before returning.
+                // Otherwise the client thinks the session is ready while the PS5 is still on a black Remote Play screen.
                 if (options.AutoStartStream)
-                    _ = Task.Run(() => RunPsnDataPhaseAsync(session.Id, state, control, options.AutoConnectController));
+                {
+                    using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, state.Cts.Token);
+                    await RunPsnDataPhaseAsync(session.Id, state, control, options.AutoConnectController, linked.Token);
+                }
                 return session;
             }
             finally
@@ -309,45 +331,127 @@ namespace RemotePlay.Services.Session
         private void LogPsnStep(string step, bool success, string? detail) =>
             _logger.LogInformation("PSN session [{Step}] {Result} {Detail}", step, success ? "OK" : "FAILED", detail);
 
+        private void ReportPsnConnectProgress(string userId, string step, bool success, string? detail)
+        {
+            LogPsnStep(step, success, detail);
+            var phase = MapPsnStepToPhase(step);
+            if (phase == null) return;
+
+            _ = PushPsnConnectProgressAsync(userId, phase, success, detail);
+        }
+
+        /// <summary>Maps detailed connector/holepunch steps to coarse UI phases.</summary>
+        private static string? MapPsnStepToPhase(string step)
+        {
+            if (string.IsNullOrWhiteSpace(step)) return null;
+            if (step.Contains("cleaned up", StringComparison.OrdinalIgnoreCase)) return null;
+
+            if (step.Contains("token", StringComparison.OrdinalIgnoreCase)) return "token";
+            if (step.Contains("push", StringComparison.OrdinalIgnoreCase)
+                || step.Contains("WebSocket", StringComparison.OrdinalIgnoreCase)
+                || step.Contains("push server", StringComparison.OrdinalIgnoreCase))
+                return "push";
+            if (step.Contains("Create PSN session", StringComparison.OrdinalIgnoreCase)
+                || step.Contains("Session ready", StringComparison.OrdinalIgnoreCase))
+                return "session";
+            if (step.Contains("join session", StringComparison.OrdinalIgnoreCase)
+                || step.Contains("wake", StringComparison.OrdinalIgnoreCase))
+                return "wake";
+            if (step.Contains("Console joined", StringComparison.OrdinalIgnoreCase)
+                || step.Contains("customData1", StringComparison.OrdinalIgnoreCase))
+                return "joined";
+            if (step.Contains("OFFER", StringComparison.OrdinalIgnoreCase)
+                || step.Contains("ACCEPT", StringComparison.OrdinalIgnoreCase)
+                || step.Contains("candidate", StringComparison.OrdinalIgnoreCase)
+                || step.Contains("UDP", StringComparison.OrdinalIgnoreCase)
+                || step.Contains("channel established", StringComparison.OrdinalIgnoreCase)
+                || step.Contains("hole", StringComparison.OrdinalIgnoreCase))
+                return "network";
+            if (step.Contains("registration", StringComparison.OrdinalIgnoreCase)
+                || step.Contains("PSN registration", StringComparison.OrdinalIgnoreCase))
+                return "register";
+            if (step.Contains("session request", StringComparison.OrdinalIgnoreCase)
+                || step.Contains("RUDP", StringComparison.OrdinalIgnoreCase))
+                return "ready";
+            if (step.Contains("switch to stream", StringComparison.OrdinalIgnoreCase)
+                || step.Contains("Starting stream", StringComparison.OrdinalIgnoreCase)
+                || step.Contains("stream connection", StringComparison.OrdinalIgnoreCase))
+                return "stream";
+
+            return null;
+        }
+
+        private async Task PushPsnConnectProgressAsync(string userId, string phase, bool success, string? detail)
+        {
+            try
+            {
+                if (string.IsNullOrWhiteSpace(userId)) return;
+                var hub = _serviceProvider.GetRequiredService<IHubContext<StreamingHub>>();
+                await hub.Clients.Group(StreamingHub.GetUserGroupName(userId)).SendAsync(
+                    "PsnConnectProgress",
+                    new { phase, success, detail, timestamp = DateTime.UtcNow });
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "Failed to push PSN connect progress ({Phase})", phase);
+            }
+        }
+
         /// <summary>
         /// Second half of PSN streaming: punch the data channel -> wait for the session ID -> ask the console to switch to the stream connection -> start streaming.
         /// </summary>
-        private async Task RunPsnDataPhaseAsync(Guid sessionId, PsnSessionState state, PsnRudpCtrlConnection control, bool autoConnectController)
+        private async Task RunPsnDataPhaseAsync(
+            Guid sessionId,
+            PsnSessionState state,
+            PsnRudpCtrlConnection control,
+            bool autoConnectController,
+            CancellationToken ct)
         {
-            var ct = state.Cts.Token;
             try
             {
                 if (!_sessions.TryGetValue(sessionId, out var entry)) return;
 
-                var channel = await state.Live.PunchDataChannelAsync(LogPsnStep, ct);
-                await channel.DrainAsync(TimeSpan.FromSeconds(1), ct);
+                void Report(string step, bool success, string? detail) =>
+                    ReportPsnConnectProgress(state.UserId, step, success, detail);
+
+                // Data-channel punch overlaps with SessionReady (session ID arrives on the control channel during this window)
+                var readyTask = entry.Session.SessionReady.Task;
+                var channel = await state.Live.PunchDataChannelAsync(Report, ct);
+                await channel.DrainAsync(TimeSpan.FromMilliseconds(250), ct);
                 entry.Session.PsnDataSocket = channel.Socket;
 
-                // The session ID usually arrives around the time the data channel is punched; fall back to a locally generated one if it never arrives
-                var readyTask = entry.Session.SessionReady.Task;
-                if (await Task.WhenAny(readyTask, Task.Delay(TimeSpan.FromSeconds(10), ct)) != readyTask)
+                if (!readyTask.IsCompleted)
                 {
-                    _logger.LogWarning("PSN: session ID not received, using a locally generated session ID");
-                    entry.Session.SessionId = GenerateFallbackSessionId();
-                    entry.Session.SessionReady.TrySetResult(true);
+                    if (await Task.WhenAny(readyTask, Task.Delay(TimeSpan.FromSeconds(5), ct)) != readyTask)
+                    {
+                        _logger.LogWarning("PSN: session ID not received, using a locally generated session ID");
+                        entry.Session.SessionId = GenerateFallbackSessionId();
+                        entry.Session.SessionReady.TrySetResult(true);
+                    }
                 }
 
+                Report("Request switch to stream connection", true, null);
                 await state.Live.Rudp.SendSwitchToStreamConnectionAsync(ct);
                 if (await Task.WhenAny(state.SwitchAck.Task, Task.Delay(TimeSpan.FromSeconds(10), ct)) != state.SwitchAck.Task)
                     throw new TimeoutException("Console did not acknowledge the switch to the stream connection");
+                Report("Console acknowledged switch to stream connection", true, null);
                 _logger.LogInformation("PSN: console acknowledged, switching to the stream connection");
 
-                await Task.Delay(500, ct);
-                await StartStreamAndControllerAsync(sessionId, autoConnectController, ct);
+                Report("Starting stream", true, null);
+                // Settle delay is shorter than LAN: the console has already ACKed the stream switch
+                await StartStreamAndControllerAsync(sessionId, autoConnectController, ct, settleDelayMs: 100);
             }
             catch (OperationCanceledException)
             {
-                // Session was stopped
+                _logger.LogInformation("PSN data phase cancelled for session {SessionId}", sessionId);
+                await StopSessionAsync(sessionId);
+                throw;
             }
             catch (Exception ex)
             {
                 _logger.LogError(ex, "PSN stream start failed, closing session {SessionId}", sessionId);
                 await StopSessionAsync(sessionId);
+                throw;
             }
         }
 
@@ -399,6 +503,17 @@ namespace RemotePlay.Services.Session
                 return true;
             }
             return false;
+        }
+
+        /// <summary>Stops every in-memory PSN remote session (process-wide; only one PSN connection is allowed).</summary>
+        private async Task StopAllPsnSessionsAsync(CancellationToken cancellationToken = default)
+        {
+            var ids = _psnStates.Keys.ToArray();
+            if (ids.Length == 0) return;
+
+            _logger.LogInformation("Stopping {Count} orphaned/existing PSN session(s) before a new connect", ids.Length);
+            foreach (var id in ids)
+                await StopSessionAsync(id, cancellationToken);
         }
 
         public async Task<bool> SendInputAsync(Guid sessionId, InputState input, CancellationToken cancellationToken = default)
@@ -922,10 +1037,14 @@ namespace RemotePlay.Services.Session
         }
 
         /// <summary>等主机准备好后开始串流，并按需自动连接、启动控制器</summary>
-        private async Task StartStreamAndControllerAsync(Guid sessionId, bool autoConnectController, CancellationToken ct)
+        private async Task StartStreamAndControllerAsync(
+            Guid sessionId,
+            bool autoConnectController,
+            CancellationToken ct,
+            int settleDelayMs = 500)
         {
-            // 等待一小段时间让 PS5 准备好
-            await Task.Delay(500, ct);
+            if (settleDelayMs > 0)
+                await Task.Delay(settleDelayMs, ct);
 
             // 启动主流媒体连接
             var streamingService = _serviceProvider.GetRequiredService<IStreamingService>();

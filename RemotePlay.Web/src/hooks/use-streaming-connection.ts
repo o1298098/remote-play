@@ -28,6 +28,7 @@ import {
   resetDualSenseMotion,
 } from '@/service/dualsense-hid.service'
 import { apiRequest } from '@/service/api-client'
+import { resolveStreamingConnectError } from '@/utils/streaming-connect-error'
 import {
   catchUpVideoLatency,
   computeJitterBufferIntervalAvgMs,
@@ -114,7 +115,7 @@ interface UseStreamingConnectionParams {
   /** 自管低延迟 canvas；有 TrackProcessor 时启用 */
   canvasRef?: React.RefObject<HTMLCanvasElement | null>
   toast: ToastFn
-  onConnectionError?: (reason: string) => void
+  onConnectionError?: (reason: string, context?: { phase: 'connect' | 'stream' }) => void
 }
 
 export function useStreamingConnection({
@@ -154,6 +155,8 @@ export function useStreamingConnection({
   const gamepadButtonSentRef = useRef<Map<string, boolean>>(new Map())
   const isConnectedRef = useRef<boolean>(false)
   const hasAttemptedInitialConnectRef = useRef<boolean>(false)
+  const isPsnDeviceRef = useRef<boolean>(false)
+  const connectAbortRef = useRef<AbortController | null>(null)
   const rumbleSettingsRef = useRef<RumbleSettings>(getRumbleSettings())
   const hasTriggeredErrorCallbackRef = useRef<boolean>(false)
   
@@ -1084,10 +1087,15 @@ export function useStreamingConnection({
       }
 
       // PSN 异地设备没有可探测的 IP，也无法预先知道在线状态：唤醒与加入由后端在创建会话时完成
-      if (device.connectionMode === 'PSN') {
+      const isPsnRemote =
+        device.connectionMode === 'PSN' ||
+        (!device.ipAddress && typeof device.hostId === 'string' && /^[0-9a-fA-F]{64}$/.test(device.hostId))
+      if (isPsnRemote) {
+        isPsnDeviceRef.current = true
         setConnectionState(t('streaming.connection.state.connectingPsn'))
         return true
       }
+      isPsnDeviceRef.current = false
 
       if (!device.ipAddress) {
         throw new Error(t('streaming.connection.errors.ipNotSet'))
@@ -1487,6 +1495,12 @@ export function useStreamingConnection({
   )
 
   const disconnect = useCallback(() => {
+    if (connectAbortRef.current) {
+      connectAbortRef.current.abort()
+      connectAbortRef.current = null
+    }
+    streamingHubService.onPsnConnectProgress = undefined
+
     stopStickProcessing()
     gamepadEnabledRef.current = false
     gamepadButtonDesiredRef.current.clear()
@@ -1627,6 +1641,8 @@ export function useStreamingConnection({
 
       setIsConnecting(true)
       setConnectionState(t('streaming.connection.state.connecting'))
+      connectAbortRef.current?.abort()
+      connectAbortRef.current = new AbortController()
     }
 
     // Safari：必须在任何 await 之前同步触发 audio.play()，否则后续独立音轨会被自动播放策略静音
@@ -1660,12 +1676,39 @@ export function useStreamingConnection({
         throw new Error(t('streaming.connection.errors.deviceNotReady'))
       }
 
-      setConnectionState(t('streaming.connection.state.creatingSession'))
-
       if (!hostId) {
         throw new Error(t('streaming.connection.errors.missingDeviceInfo'))
       }
-      const sessionResponse = await streamingService.startSession(hostId)
+
+      // PSN 建连步骤多：先连 StreamingHub，用进度推送更新状态，避免一直停在「创建会话」
+      if (isPsnDeviceRef.current) {
+        setConnectionState(t('streaming.connection.state.connectingPsn'))
+        try {
+          await streamingHubService.ensureConnected()
+          streamingHubService.onPsnConnectProgress = (payload) => {
+            const phase = typeof payload?.phase === 'string' ? payload.phase : ''
+            const key = `streaming.connection.state.psnProgress.${phase}`
+            const label = t(key)
+            if (label && label !== key) {
+              setConnectionState(label)
+            }
+          }
+        } catch (hubError) {
+          console.warn('⚠️ 提前连接 StreamingHub 失败，PSN 进度可能不可见:', hubError)
+        }
+      } else {
+        setConnectionState(t('streaming.connection.state.creatingSession'))
+      }
+
+      let sessionResponse
+      try {
+        sessionResponse = await streamingService.startSession(
+          hostId,
+          connectAbortRef.current?.signal
+        )
+      } finally {
+        streamingHubService.onPsnConnectProgress = undefined
+      }
       console.log('会话创建响应:', sessionResponse)
       console.log('响应数据字段:', {
         success: sessionResponse.success,
@@ -1677,9 +1720,10 @@ export function useStreamingConnection({
 
       if (!sessionResponse.success) {
         throw new Error(
-          sessionResponse.errorMessage ||
-            sessionResponse.message ||
-            t('streaming.connection.errors.sessionCreateFailed')
+          resolveStreamingConnectError(t, {
+            message: sessionResponse.errorMessage || sessionResponse.message,
+            errorCode: sessionResponse.errorCode,
+          })
         )
       }
 
@@ -1702,10 +1746,12 @@ export function useStreamingConnection({
       }
       }
 
-      // 尽早连上 StreamingHub，避免 PS5 断流通知因 Hub 未连接而丢失
-      void streamingHubService.ensureConnected().catch((error) => {
-        console.warn('⚠️ 提前连接 StreamingHub 失败（可稍后重试）:', error)
-      })
+      // 尽早连上 StreamingHub，避免 PS5 断流通知因 Hub 未连接而丢失（PSN 已在 start-session 前连接）
+      if (!isPsnDeviceRef.current) {
+        void streamingHubService.ensureConnected().catch((error) => {
+          console.warn('⚠️ 提前连接 StreamingHub 失败（可稍后重试）:', error)
+        })
+      }
 
       // 视频走 WebRTC RTP（浏览器硬解）；编码跟设备 streamType
       let configuredStreamType: string | undefined
@@ -2589,7 +2635,7 @@ export function useStreamingConnection({
           
           if (isConnectedRef.current && disconnectReason && onConnectionError && !hasTriggeredErrorCallbackRef.current) {
             hasTriggeredErrorCallbackRef.current = true
-            onConnectionError(disconnectReason)
+            onConnectionError(disconnectReason, { phase: 'stream' })
           }
           
           setIsConnected(false)
@@ -2723,7 +2769,7 @@ export function useStreamingConnection({
           if (isConnectedRef.current && onConnectionError && !hasTriggeredErrorCallbackRef.current) {
             hasTriggeredErrorCallbackRef.current = true
             const reason = t('streaming.connection.errors.iceFailed', 'ICE 连接失败，可能是网络不可达或 TURN 服务器问题')
-            onConnectionError(reason)
+            onConnectionError(reason, { phase: 'stream' })
           }
           
           // ✅ 延迟后尝试 ICE Restart（避免短暂抖动）
@@ -2762,7 +2808,7 @@ export function useStreamingConnection({
             if (disconnectedDuration >= 15000) {
               hasTriggeredErrorCallbackRef.current = true
               const reason = t('streaming.connection.errors.iceDisconnected', 'ICE 连接断开，可能是网络波动或 NAT 映射过期')
-              onConnectionError(reason)
+              onConnectionError(reason, { phase: 'stream' })
             }
           }
           
@@ -3050,6 +3096,14 @@ export function useStreamingConnection({
 
       startStickProcessing()
     } catch (error) {
+      const aborted =
+        (error instanceof DOMException && error.name === 'AbortError') ||
+        (error instanceof Error && (error.name === 'AbortError' || /aborted|The user aborted/i.test(error.message)))
+      if (aborted) {
+        console.log('连接已取消（用户退出）')
+        return
+      }
+
       if (isRebuild) {
         // 重建失败：丢弃新连接，继续使用旧连接，稍后可再次尝试
         console.error('❌ WebRTC 连接重建失败，保留原连接:', error)
@@ -3066,32 +3120,22 @@ export function useStreamingConnection({
       }
 
       console.error('连接失败:', error)
-      // 连接失败，更新状态显示在顶栏，不再显示弹出提示
       setConnectionState(t('streaming.connection.state.failed'))
-      
-      // 生成错误原因
-      let errorReason = t('streaming.connection.errors.connectionFailed', '连接失败')
-      if (error instanceof Error) {
-        const errorMessage = error.message.toLowerCase()
-        if (errorMessage.includes('timeout') || errorMessage.includes('超时')) {
-          errorReason = t('streaming.connection.errors.connectionTimeout', '连接超时')
-        } else if (errorMessage.includes('device') || errorMessage.includes('设备')) {
-          errorReason = error.message
-        } else if (errorMessage.includes('session') || errorMessage.includes('会话')) {
-          errorReason = t('streaming.connection.errors.sessionFailed', '会话创建失败')
-        } else if (errorMessage.includes('offer') || errorMessage.includes('offer')) {
-          errorReason = t('streaming.connection.errors.offerFailed', 'Offer 创建失败')
-        } else {
-          errorReason = error.message || errorReason
-        }
+
+      const rawMessage = error instanceof Error ? error.message : String(error ?? '')
+      const errorReason = resolveStreamingConnectError(t, { message: rawMessage })
+
+      // Skip toast/navigation for intentional cancel
+      if (errorReason === t('streaming.connection.errors.psnCancelled')) {
+        disconnect()
+        return
       }
-      
-      // 触发错误回调（只触发一次）
+
       if (onConnectionError && !hasTriggeredErrorCallbackRef.current) {
         hasTriggeredErrorCallbackRef.current = true
-        onConnectionError(errorReason)
+        onConnectionError(errorReason, { phase: 'connect' })
       }
-      
+
       disconnect()
     } finally {
       setIsConnecting(false)
@@ -3496,7 +3540,7 @@ export function useStreamingConnection({
         payload?.reason ||
         t('streaming.connection.errors.hostDisconnected', '主机已断开串流')
       console.warn('⚠️ PS5/主机端会话断开，结束串流 UI', payload)
-      onConnectionError?.(reason)
+      onConnectionError?.(reason, { phase: 'stream' })
     }
 
     streamingHubService.onUpstreamStats = (payload) => {

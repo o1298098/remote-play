@@ -67,6 +67,13 @@ export interface UpstreamStreamStatsPayload {
   serverDroppedFrames?: number | null
 }
 
+export interface PsnConnectProgressPayload {
+  phase?: string
+  success?: boolean
+  detail?: string | null
+  timestamp?: string
+}
+
 export class StreamingHubService {
   private connection: signalR.HubConnection | null = null
   private connectingPromise: Promise<signalR.HubConnection> | null = null
@@ -80,6 +87,8 @@ export class StreamingHubService {
   public onSessionDisconnected?: (payload: SessionDisconnectedPayload) => void
   /** 后端回推的 PS5→后端上游丢包与服务端发送统计 */
   public onUpstreamStats?: (payload: UpstreamStreamStatsPayload) => void
+  /** PSN 异地建连进度（start-session 期间） */
+  public onPsnConnectProgress?: (payload: PsnConnectProgressPayload) => void
 
   private ensureConnection(): Promise<signalR.HubConnection> {
     if (this.connection && this.connection.state === signalR.HubConnectionState.Connected) {
@@ -147,6 +156,10 @@ export class StreamingHubService {
 
     connection.on('UpstreamStats', (payload: UpstreamStreamStatsPayload) => {
       this.onUpstreamStats?.(payload)
+    })
+
+    connection.on('PsnConnectProgress', (payload: PsnConnectProgressPayload) => {
+      this.onPsnConnectProgress?.(payload)
     })
 
     connection.on('Error', (message: string) => {

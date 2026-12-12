@@ -42,7 +42,7 @@ namespace RemotePlay.Services.Streaming.AV
             _onFrameLossCallback = cb;
         }
 
-        public void SetHeader(byte[] header) { }
+        public void SetHeader(byte[]? header) { }
 
         public void ProcessPacket(AVPacket packet, byte[] decryptedData, Action<byte[]> onFrameReady)
         {

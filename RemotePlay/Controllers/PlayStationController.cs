@@ -338,14 +338,15 @@ namespace RemotePlay.Controllers
 
             // 设备设置每次都读：码率/分辨率改过必须进 LaunchSpec，不能沿用旧会话里的 15Mbps。
             var deviceSettings = await _deviceSettingsService.GetEffectiveSettingsAsync(userId, _device.Id, HttpContext.RequestAborted);
+            var hostType = _device.HostType ?? "PS5";
             var desiredLaunch = StreamLaunchOptionsResolver.Resolve(new RemoteSession
             {
-                Resolution = deviceSettings.Resolution,
-                Fps = deviceSettings.FrameRate,
-                Quality = deviceSettings.Quality,
+                Resolution = deviceSettings.Resolution ?? "720p",
+                Fps = deviceSettings.FrameRate ?? "30",
+                Quality = deviceSettings.Quality ?? "default",
                 Bitrate = deviceSettings.Bitrate,
                 StreamType = deviceSettings.StreamType,
-                HostType = _device.HostType ?? "PS5"
+                HostType = hostType
             });
 
             var existingSessions = await _sessionService.ListSessionsAsync();
@@ -417,11 +418,21 @@ namespace RemotePlay.Controllers
                         _session = await _sessionService.StartPsnSessionAsync(
                             userId,
                             psnUsername,
-                            _device.PsnDuid,
-                            _device.HostType,
-                            _device.HostName ?? _device.PsnDuid,
+                            _device.PsnDuid!,
+                            hostType,
+                            _device.HostName ?? _device.PsnDuid!,
                             sessionOptions,
                             HttpContext.RequestAborted);
+                    }
+                    catch (OperationCanceledException) when (HttpContext.RequestAborted.IsCancellationRequested)
+                    {
+                        _logger.LogInformation("PSN session start cancelled for device {DeviceId} (client left)", _device.Id);
+                        return Ok(new ApiErrorResponse
+                        {
+                            Success = false,
+                            ErrorMessage = "Connection cancelled",
+                            ErrorCode = ErrorCode.PsnCancelled
+                        });
                     }
                     catch (PsnRemoteAuthException ex)
                     {
@@ -440,26 +451,39 @@ namespace RemotePlay.Controllers
                         {
                             Success = false,
                             ErrorMessage = ex.Message,
-                            ErrorCode = ErrorCode.InvalidRequest
+                            ErrorCode = ClassifyPsnStartError(ex)
                         });
                     }
                 }
                 else
                 {
-                    _session = await _sessionService.StartSessionAsync(
-                        _device.IpAddress!,
-                        new()
+                    try
+                    {
+                        _session = await _sessionService.StartSessionAsync(
+                            _device.IpAddress!,
+                            new()
+                            {
+                                HostId = _device.HostId,
+                                HostName = _device.HostName,
+                                HostIp = _device.IpAddress!,
+                                RegistrationKey = Convert.FromHexString(_device.RegistKey ?? string.Empty),
+                                ServerKey = Convert.FromHexString(_device.RPKey ?? string.Empty),
+                                CreatedAt = DateTime.UtcNow,
+                                ExpiresAt = DateTime.UtcNow.AddDays(30)
+                            },
+                            hostType,
+                            sessionOptions);
+                    }
+                    catch (InvalidOperationException ex)
+                    {
+                        _logger.LogWarning(ex, "LAN session start failed for device {DeviceId}", _device.Id);
+                        return Ok(new ApiErrorResponse
                         {
-                            HostId = _device.HostId,
-                            HostName = _device.HostName,
-                            HostIp = _device.IpAddress!,
-                            RegistrationKey = Convert.FromHexString(_device.RegistKey ?? string.Empty),
-                            ServerKey = Convert.FromHexString(_device.RPKey ?? string.Empty),
-                            CreatedAt = DateTime.UtcNow,
-                            ExpiresAt = DateTime.UtcNow.AddDays(30)
-                        },
-                        _device.HostType,
-                        sessionOptions);
+                            Success = false,
+                            ErrorMessage = ex.Message,
+                            ErrorCode = ClassifyPsnStartError(ex)
+                        });
+                    }
                 }
             }
 
@@ -469,6 +493,35 @@ namespace RemotePlay.Controllers
                 Data = _session,
                 Message = "会话启动成功"
             });
+        }
+
+        private static ErrorCode ClassifyPsnStartError(Exception ex)
+        {
+            var message = ex.Message ?? string.Empty;
+            if (ex is TimeoutException
+                || message.Contains("join the session", StringComparison.OrdinalIgnoreCase)
+                || message.Contains("rest mode", StringComparison.OrdinalIgnoreCase)
+                || message.Contains("Stay Connected", StringComparison.OrdinalIgnoreCase)
+                || message.Contains("wake", StringComparison.OrdinalIgnoreCase))
+                return ErrorCode.PsnConsoleUnreachable;
+
+            if (message.Contains("already in progress", StringComparison.OrdinalIgnoreCase)
+                || message.Contains("already in use", StringComparison.OrdinalIgnoreCase))
+                return ErrorCode.PsnBusy;
+
+            if (message.Contains("already occupied", StringComparison.OrdinalIgnoreCase)
+                || message.Contains("已被远程连接占用", StringComparison.Ordinal))
+                return ErrorCode.PsnConsoleBusy;
+
+            if (message.Contains("crashed", StringComparison.OrdinalIgnoreCase)
+                || message.Contains("远程游玩服务已崩溃", StringComparison.Ordinal)
+                || message.Contains("80108b15", StringComparison.OrdinalIgnoreCase))
+                return ErrorCode.PsnConsoleRpCrashed;
+
+            if (ex is NotSupportedException)
+                return ErrorCode.PsnConnectFailed;
+
+            return ErrorCode.PsnConnectFailed;
         }
 
         /// <summary>

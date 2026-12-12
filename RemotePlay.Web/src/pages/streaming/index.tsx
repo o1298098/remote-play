@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useCallback, useState } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
+import { useTranslation } from 'react-i18next'
 import { useToast } from '@/hooks/use-toast'
 import { Wifi, AlertTriangle } from 'lucide-react'
 import { StreamingHeader } from './components/StreamingHeader'
@@ -17,6 +18,7 @@ import { useDevice } from '@/hooks/use-device'
 export default function Streaming() {
   const navigate = useNavigate()
   const [searchParams] = useSearchParams()
+  const { t } = useTranslation()
   const { toast } = useToast()
   const { isMobile, isLandscape, isPortrait } = useDevice()
 
@@ -90,19 +92,20 @@ export default function Streaming() {
     videoRef,
     canvasRef,
     toast,
-    onConnectionError: (reason: string) => {
-      // 显示断开原因，使用较短的显示时间，避免长时间遮挡
+    onConnectionError: (reason: string, context) => {
+      const isConnectPhase = context?.phase === 'connect'
       toast({
-        title: '连接已断开',
+        title: isConnectPhase
+          ? t('streaming.connection.toast.connectFailedTitle')
+          : t('streaming.connection.toast.disconnectedTitle'),
         description: reason,
         variant: 'destructive',
-        duration: 3000, // 3秒后自动消失
+        duration: isConnectPhase ? 5000 : 3000,
       })
-      // 延迟导航，让用户看到提示但不会太久
       setTimeout(() => {
         disconnect()
         navigate('/devices')
-      }, 3000)
+      }, isConnectPhase ? 5000 : 3000)
     },
   })
 

@@ -204,14 +204,14 @@ export function StreamingControllerMappingPanel({
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent
-        overlayClassName="bg-black/35 backdrop-blur-[2px]"
-        className="max-w-4xl gap-3 border-white/15 bg-slate-950/55 p-4 text-white shadow-2xl backdrop-blur-md sm:rounded-2xl"
+        overlayClassName="bg-black/25 backdrop-blur-[1px]"
+        className="max-w-3xl gap-2 border-white/20 bg-black/40 p-3 text-white shadow-2xl backdrop-blur-md dark:border-white/20 dark:bg-black/40 sm:rounded-2xl [&>button]:text-white [&>button]:hover:bg-white/10 [&>button]:dark:hover:bg-white/10"
       >
-        <DialogHeader className="space-y-1 pr-8">
-          <DialogTitle className="text-base sm:text-lg">
+        <DialogHeader className="space-y-0.5 pr-8">
+          <DialogTitle className="text-base">
             {t('streaming.controllerMapping.title')}
           </DialogTitle>
-          <DialogDescription className="text-xs text-white/65 sm:text-sm">
+          <DialogDescription className="text-xs text-white/60">
             {t('streaming.controllerMapping.description')}
           </DialogDescription>
         </DialogHeader>
@@ -225,24 +225,27 @@ export function StreamingControllerMappingPanel({
           onLeftStickDirectionClear={handleClearLeftStickMapping}
           isListening={isListening}
           leftStickListening={leftStickListening}
+          compactActions={
+            <>
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={handleReset}
+                className="h-8 border-white/20 bg-white/5 text-white hover:bg-white/10"
+              >
+                <RotateCcw className="mr-1.5 h-3.5 w-3.5" />
+                {t('devices.controllerMapping.reset')}
+              </Button>
+              <Button
+                size="sm"
+                onClick={() => onOpenChange(false)}
+                className="h-8 bg-blue-600 text-white hover:bg-blue-700"
+              >
+                {t('streaming.controllerMapping.done')}
+              </Button>
+            </>
+          }
         />
-
-        <div className="flex justify-end gap-2">
-          <Button
-            variant="outline"
-            onClick={handleReset}
-            className="border-white/20 bg-white/5 text-white hover:bg-white/10"
-          >
-            <RotateCcw className="mr-2 h-4 w-4" />
-            {t('devices.controllerMapping.reset')}
-          </Button>
-          <Button
-            onClick={() => onOpenChange(false)}
-            className="bg-blue-600 text-white hover:bg-blue-700"
-          >
-            {t('streaming.controllerMapping.done')}
-          </Button>
-        </div>
       </DialogContent>
     </Dialog>
   )

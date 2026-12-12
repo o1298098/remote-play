@@ -63,6 +63,12 @@
       "5006": "Échec du réveil",
       "5007": "Échec du chargement des paramètres de l'appareil",
       "5008": "Échec de l'enregistrement des paramètres de l'appareil",
+      "5101": "Connexion PSN expirée. Veuillez vous reconnecter à PSN.",
+      "5102": "Une connexion PSN précédente est encore en cours de nettoyage. Réessayez dans un instant.",
+      "5103": "La console est occupée par une autre session à distance. Réessayez plus tard.",
+      "5104": "Impossible de se connecter à la console via PSN. Vérifiez Remote Play et le réseau, puis réessayez.",
+      "5105": "Connexion annulée",
+      "5106": "Console injoignable. Vérifiez qu'elle est allumée ou en mode repos avec le démarrage réseau activé.",
       "6001": "Contrôleur non connecté",
       "6002": "Échec de la connexion du contrôleur",
       "6003": "Échec du démarrage du contrôleur",
@@ -73,7 +79,8 @@
       "8001": "Service de statistiques de latence désactivé",
       "8002": "Statistiques de latence introuvables pour cette session",
       "8003": "Échec de la récupération des statistiques de latence",
-      "8004": "Échec de l'enregistrement de l'heure de réception"
+      "8004": "Échec de l'enregistrement de l'heure de réception",
+      "5107": "Remote Play a planté sur la console. Mettez-la en veille puis réveillez-la, ou redémarrez-la, puis réessayez."
     }
   },
   "auth": {
@@ -576,6 +583,12 @@
     }
   },
   "streaming": {
+    "controllerMapping": {
+      "open": "Mappage du contrôleur",
+      "title": "Mappage du contrôleur",
+      "description": "Cliquez sur un bouton du contrôleur, puis appuyez sur une touche ou un bouton de souris.",
+      "done": "Terminé"
+    },
     "monitor": {
       "enable": "Activer la surveillance",
       "disable": "Désactiver la surveillance",
@@ -630,6 +643,18 @@
         "waitingReadyWithTime": "Attente que l'appareil soit prêt... ({{seconds}}s)",
         "connecting": "Connexion...",
         "creatingSession": "Création de la session...",
+        "connectingPsn": "Connexion à la console via PSN...",
+        "psnProgress": {
+          "token": "Vérification du compte PSN...",
+          "push": "Connexion au service push PSN...",
+          "session": "Création de la session distante...",
+          "wake": "Réveil de la console et attente de sa participation (peut prendre 1 à 2 minutes)...",
+          "joined": "Console connectée, préparation de la liaison...",
+          "network": "Établissement du chemin réseau vers la console...",
+          "register": "Enregistrement auprès de la console...",
+          "ready": "Console prête, démarrage du flux...",
+          "stream": "Démarrage du flux audio/vidéo..."
+        },
         "connected": "Connecté",
         "failed": "Échec de la connexion"
       },
@@ -642,6 +667,7 @@
         "connectedTitle": "Connecté",
         "connectedDescription": "Flux vidéo connecté",
         "connectFailedTitle": "Échec de la connexion",
+        "disconnectedTitle": "Connexion interrompue",
         "controllerFailedTitle": "Échec de la connexion du contrôleur",
         "streamFrozenTitle": "Lecture gelée détectée",
         "streamFrozenDescription": "Images gelées : {{frozen}}, récupérées : {{recovered}}. Une nouvelle image clé a été demandée.",
@@ -664,7 +690,19 @@
         "sessionIdMissing": "Échec de l'obtention de l'ID de session",
         "offerCreateFailed": "Échec de la création de l'offre WebRTC",
         "offerDataMissing": "Réponse d'offre manquante de données",
-        "unknown": "Erreur inconnue"
+        "connectionFailed": "Échec de la connexion",
+        "connectionTimeout": "Délai de connexion dépassé",
+        "sessionFailed": "Échec de la création de la session",
+        "offerFailed": "Échec de la négociation de connexion",
+        "jsonParseFailed": "Réponse serveur inattendue. Veuillez réessayer.",
+        "psnBusy": "Une connexion PSN précédente est encore en cours de nettoyage. Réessayez dans un instant.",
+        "psnConsoleBusy": "La console est occupée par une autre session à distance. Réessayez plus tard.",
+        "psnConnectFailed": "Impossible de se connecter à la console via PSN. Vérifiez Remote Play et le réseau, puis réessayez.",
+        "psnCancelled": "Connexion annulée",
+        "psnUnreachable": "Console injoignable. Vérifiez qu'elle est allumée ou en mode repos avec le démarrage réseau activé.",
+        "psnLoginRequired": "Connexion PSN expirée. Veuillez vous reconnecter à PSN.",
+        "unknown": "Erreur inconnue",
+        "psnConsoleRpCrashed": "Remote Play a planté sur la console. Mettez-la en veille puis réveillez-la, ou redémarrez-la, puis réessayez."
       }
     }
   }

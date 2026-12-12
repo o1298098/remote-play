@@ -30,7 +30,6 @@ namespace RemotePlay.Services.Streaming.Emergency
         private const int KEYFRAME_REQUEST_THRESHOLD = 2; // 关键帧请求阈值（连续失败次数）
         private const int KEYFRAME_REQUEST_COOLDOWN_SECONDS = 1; // 关键帧请求冷却时间（秒）
         // 功能开关：受控启用重连；改进后重新启用，但添加更严格的超时和错误处理
-        private const bool ENABLE_TAKION_RECONNECT = true;
         
         // ✅ 熔断机制常量
         private const int CIRCUIT_BREAKER_FAILURE_THRESHOLD = 3; // 连续失败次数达到此值后熔断
@@ -482,58 +481,38 @@ namespace RemotePlay.Services.Streaming.Emergency
                         _logger.LogWarning(ex, "⚠️ Step 1 failed, continuing with recovery");
                     }
                     
-                    // ✅ 步骤 2:（可选）重建 Takion 连接（超时 12 秒）
+                    // ✅ 步骤 2: 重建 Takion 连接（超时 12 秒）
+                    // ENABLE_TAKION_RECONNECT currently always true; keep the flag for future light-recovery mode.
                     bool reconnectSuccess = true;
-                    if (ENABLE_TAKION_RECONNECT)
+                    _logger.LogWarning("🔄 Step 2: Reconnecting Takion connection (this will reset the connection and may take up to {Timeout}s)...", RECONNECT_STEP_TIMEOUT_SECONDS);
+                    try
                     {
-                        _logger.LogWarning("🔄 Step 2: Reconnecting Takion connection (this will reset the connection and may take up to {Timeout}s)...", RECONNECT_STEP_TIMEOUT_SECONDS);
-                        try
+                        using var stepCts = CancellationTokenSource.CreateLinkedTokenSource(
+                            _cancellationToken,
+                            new CancellationTokenSource(TimeSpan.FromSeconds(RECONNECT_STEP_TIMEOUT_SECONDS)).Token);
+                        reconnectSuccess = await _reconnectTakionCallback().WaitAsync(stepCts.Token);
+                        if (reconnectSuccess)
                         {
-                            using var stepCts = CancellationTokenSource.CreateLinkedTokenSource(
-                                _cancellationToken,
-                                new CancellationTokenSource(TimeSpan.FromSeconds(RECONNECT_STEP_TIMEOUT_SECONDS)).Token);
-                            reconnectSuccess = await _reconnectTakionCallback().WaitAsync(stepCts.Token);
-                            if (reconnectSuccess)
-                            {
-                                _logger.LogWarning("✅ Step 2: Takion reconnection successful");
-                            }
-                            else
-                            {
-                                _logger.LogError("❌ Step 2: Takion reconnection returned false");
-                            }
+                            _logger.LogWarning("✅ Step 2: Takion reconnection successful");
                         }
-                        catch (OperationCanceledException)
+                        else
                         {
-                            _logger.LogError("❌ Step 2 timeout ({Timeout}s) or cancelled, reconnection failed", RECONNECT_STEP_TIMEOUT_SECONDS);
-                            reconnectSuccess = false;
-                        }
-                        catch (Exception ex)
-                        {
-                            _logger.LogError(ex, "❌ Step 2 exception, reconnection failed");
-                            reconnectSuccess = false;
+                            _logger.LogError("❌ Step 2: Takion reconnection returned false");
                         }
                     }
-                    else
+                    catch (OperationCanceledException)
                     {
-                        _logger.LogInformation("Step 2: Skipped (Takion reconnect disabled, using light recovery only)");
+                        _logger.LogError("❌ Step 2 timeout ({Timeout}s) or cancelled, reconnection failed", RECONNECT_STEP_TIMEOUT_SECONDS);
+                        reconnectSuccess = false;
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.LogError(ex, "❌ Step 2 exception, reconnection failed");
+                        reconnectSuccess = false;
                     }
 
-                    // ✅ 改进恢复成功判断：如果重连被禁用，恢复成功取决于重置流状态是否成功
-                    // 注意：即使重连被禁用，重置流状态和请求关键帧也可能有效
-                    // 但我们需要在恢复后检查流是否真正恢复（通过检查是否有新帧）
-                    if (ENABLE_TAKION_RECONNECT)
-                    {
-                        recoverySuccess = reconnectSuccess;
-                        failureReason = reconnectSuccess ? "" : "Takion reconnection failed or timeout";
-                    }
-                    else
-                    {
-                        // ✅ 轻量恢复模式：只执行了重置流状态和请求关键帧
-                        // 恢复是否成功需要在恢复后通过检查流状态来判断
-                        // 这里先标记为成功，但会在恢复后通过检查流状态来验证
-                        recoverySuccess = true; // 轻量恢复总是"成功"，但实际效果需要验证
-                        failureReason = "";
-                    }
+                    recoverySuccess = reconnectSuccess;
+                    failureReason = reconnectSuccess ? "" : "Takion reconnection failed or timeout";
                 }
                 catch (OperationCanceledException)
                 {

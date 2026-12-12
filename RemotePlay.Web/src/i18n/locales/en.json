@@ -63,6 +63,12 @@
       "5006": "Wake failed",
       "5007": "Failed to load device settings",
       "5008": "Failed to save device settings",
+      "5101": "PSN sign-in expired. Please sign in to PSN again.",
+      "5102": "A previous PSN connection is still cleaning up. Please try again in a moment.",
+      "5103": "The console is busy with another remote session. Please try again later.",
+      "5104": "Could not connect to the console through PSN. Check Remote Play and your network, then retry.",
+      "5105": "Connection cancelled",
+      "5106": "Could not reach the console. Make sure it is on or in rest mode with network power-on enabled.",
       "6001": "Controller not connected",
       "6002": "Controller connection failed",
       "6003": "Controller start failed",
@@ -73,7 +79,8 @@
       "8001": "Latency stats service disabled",
       "8002": "Latency stats not found for this session",
       "8003": "Failed to get latency stats",
-      "8004": "Failed to record receive time"
+      "8004": "Failed to record receive time",
+      "5107": "Remote Play on the console has crashed. Put the console to sleep and wake it, or reboot, then retry."
     }
   },
   "auth": {
@@ -436,11 +443,11 @@
         "DPAD_DOWN": "D-Pad Down",
         "DPAD_LEFT": "D-Pad Left",
         "DPAD_RIGHT": "D-Pad Right",
-      "OPTIONS": "Options",
-      "SHARE": "Share",
-      "TOUCHPAD": "Touchpad",
-      "PS": "PS Button"
-    },
+        "OPTIONS": "Options",
+        "SHARE": "Share",
+        "TOUCHPAD": "Touchpad",
+        "PS": "PS Button"
+      },
       "mouseButtons": {
         "0": "Left Mouse",
         "1": "Middle Mouse",
@@ -662,7 +669,7 @@
     "controllerMapping": {
       "open": "Controller mapping",
       "title": "Controller mapping",
-      "description": "Click a button on the controller, then press a key or mouse button. Changes apply immediately without leaving the stream.",
+      "description": "Click a button on the controller, then press a key or mouse button.",
       "done": "Done"
     },
     "monitor": {
@@ -719,7 +726,18 @@
         "waitingReadyWithTime": "Waiting for device to be ready... ({{seconds}}s)",
         "connecting": "Connecting...",
         "creatingSession": "Creating session...",
-        "connectingPsn": "Connecting to the console through PSN (a console in standby will be woken up; this can take a minute or two)...",
+        "connectingPsn": "Connecting to the console through PSN...",
+        "psnProgress": {
+          "token": "Verifying PSN account...",
+          "push": "Connecting to PSN push service...",
+          "session": "Creating remote session...",
+          "wake": "Waking the console and waiting for it to join (may take 1–2 minutes)...",
+          "joined": "Console joined, preparing connection...",
+          "network": "Establishing network path to the console...",
+          "register": "Registering with the console...",
+          "ready": "Console ready, starting stream...",
+          "stream": "Starting audio/video stream..."
+        },
         "connected": "Connected",
         "failed": "Connection failed"
       },
@@ -732,6 +750,7 @@
         "connectedTitle": "Connected",
         "connectedDescription": "Video stream connected",
         "connectFailedTitle": "Connection failed",
+        "disconnectedTitle": "Disconnected",
         "controllerFailedTitle": "Controller connection failed",
         "streamFrozenTitle": "Playback frozen detected",
         "streamFrozenDescription": "Frozen frames: {{frozen}}, recovered: {{recovered}}. Requested a new keyframe.",
@@ -754,9 +773,20 @@
         "sessionIdMissing": "Failed to obtain session ID",
         "offerCreateFailed": "Failed to create WebRTC offer",
         "offerDataMissing": "Offer response missing data",
-        "unknown": "Unknown error"
+        "connectionFailed": "Connection failed",
+        "connectionTimeout": "Connection timed out",
+        "sessionFailed": "Failed to create session",
+        "offerFailed": "Failed to negotiate connection",
+        "jsonParseFailed": "Unexpected server response. Please try again.",
+        "psnBusy": "A previous PSN connection is still cleaning up. Please try again in a moment.",
+        "psnConsoleBusy": "The console is busy with another remote session. Please try again later.",
+        "psnConnectFailed": "Could not connect to the console through PSN. Check Remote Play and your network, then retry.",
+        "psnCancelled": "Connection cancelled",
+        "psnUnreachable": "Could not reach the console. Make sure it is on or in rest mode with network power-on enabled.",
+        "psnLoginRequired": "PSN sign-in expired. Please sign in to PSN again.",
+        "unknown": "Unknown error",
+        "psnConsoleRpCrashed": "Remote Play on the console has crashed. Put the console to sleep and wake it, or reboot, then retry."
       }
     }
   }
 }
-

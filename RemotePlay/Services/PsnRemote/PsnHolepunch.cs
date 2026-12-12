@@ -455,8 +455,8 @@ namespace RemotePlay.Services.PsnRemote
                 else if (stun != null && stun.Port != localPort)
                 {
                     _logger.LogInformation(
-                        "Ignoring STUN mapped port {MappedPort} (bound {LocalPort}); using configured public IP {PublicIp}:{LocalPort}",
-                        stun.Port, localPort, publicIp);
+                        "Ignoring STUN mapped port {MappedPort} (bound {LocalPort}); using configured public IP {PublicEndpoint}",
+                        stun.Port, localPort, $"{publicIp}:{localPort}");
                 }
                 return list;
             }

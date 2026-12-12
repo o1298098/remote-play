@@ -63,6 +63,12 @@
       "5006": "Aufwecken fehlgeschlagen",
       "5007": "Laden der Geräteeinstellungen fehlgeschlagen",
       "5008": "Speichern der Geräteeinstellungen fehlgeschlagen",
+      "5101": "PSN-Anmeldung abgelaufen. Bitte erneut bei PSN anmelden.",
+      "5102": "Eine vorherige PSN-Verbindung wird noch bereinigt. Bitte gleich erneut versuchen.",
+      "5103": "Die Konsole ist durch eine andere Remote-Sitzung belegt. Bitte später erneut versuchen.",
+      "5104": "Verbindung zur Konsole über PSN fehlgeschlagen. Remote Play und Netzwerk prüfen, dann erneut versuchen.",
+      "5105": "Verbindung abgebrochen",
+      "5106": "Konsole nicht erreichbar. Stellen Sie sicher, dass sie eingeschaltet ist oder im Ruhemodus mit Netzwerkweckung.",
       "6001": "Controller nicht verbunden",
       "6002": "Controller-Verbindung fehlgeschlagen",
       "6003": "Controller-Start fehlgeschlagen",
@@ -73,7 +79,8 @@
       "8001": "Latenzstatistik-Service deaktiviert",
       "8002": "Latenzstatistiken für diese Sitzung nicht gefunden",
       "8003": "Abrufen der Latenzstatistiken fehlgeschlagen",
-      "8004": "Aufzeichnen der Empfangszeit fehlgeschlagen"
+      "8004": "Aufzeichnen der Empfangszeit fehlgeschlagen",
+      "5107": "Remote Play auf der Konsole ist abgestürzt. Versetzen Sie die Konsole in den Ruhezustand und wecken Sie sie auf, oder starten Sie neu."
     }
   },
   "auth": {
@@ -576,6 +583,12 @@
     }
   },
   "streaming": {
+    "controllerMapping": {
+      "open": "Controller-Zuordnung",
+      "title": "Controller-Zuordnung",
+      "description": "Klicken Sie auf eine Controllertaste und drücken Sie dann eine Taste oder Maustaste.",
+      "done": "Fertig"
+    },
     "monitor": {
       "enable": "Überwachung aktivieren",
       "disable": "Überwachung deaktivieren",
@@ -630,6 +643,18 @@
         "waitingReadyWithTime": "Warte, bis das Gerät bereit ist... ({{seconds}}s)",
         "connecting": "Verbinden...",
         "creatingSession": "Sitzung wird erstellt...",
+        "connectingPsn": "Verbinde über PSN mit der Konsole...",
+        "psnProgress": {
+          "token": "PSN-Konto wird geprüft...",
+          "push": "Verbinde mit dem PSN-Push-Dienst...",
+          "session": "Remote-Sitzung wird erstellt...",
+          "wake": "Konsole wird geweckt und auf Beitritt gewartet (kann 1–2 Minuten dauern)...",
+          "joined": "Konsole beigetreten, Verbindung wird vorbereitet...",
+          "network": "Netzwerkpfad zur Konsole wird aufgebaut...",
+          "register": "Registrierung bei der Konsole...",
+          "ready": "Konsole bereit, Stream startet...",
+          "stream": "Audio-/Videostream wird gestartet..."
+        },
         "connected": "Verbunden",
         "failed": "Verbindung fehlgeschlagen"
       },
@@ -642,6 +667,7 @@
         "connectedTitle": "Verbunden",
         "connectedDescription": "Videostream verbunden",
         "connectFailedTitle": "Verbindung fehlgeschlagen",
+        "disconnectedTitle": "Verbindung getrennt",
         "controllerFailedTitle": "Controller-Verbindung fehlgeschlagen",
         "streamFrozenTitle": "Wiedergabestopp erkannt",
         "streamFrozenDescription": "Eingefrorene Bilder: {{frozen}}, wiederhergestellt: {{recovered}}. Neuer Keyframe angefordert.",
@@ -664,7 +690,19 @@
         "sessionIdMissing": "Sitzungs-ID konnte nicht abgerufen werden",
         "offerCreateFailed": "WebRTC-Angebot konnte nicht erstellt werden",
         "offerDataMissing": "Angebotsantwort enthält keine Daten",
-        "unknown": "Unbekannter Fehler"
+        "connectionFailed": "Verbindung fehlgeschlagen",
+        "connectionTimeout": "Verbindungszeitüberschreitung",
+        "sessionFailed": "Sitzung konnte nicht erstellt werden",
+        "offerFailed": "Verbindungsaushandlung fehlgeschlagen",
+        "jsonParseFailed": "Unerwartete Serverantwort. Bitte später erneut versuchen.",
+        "psnBusy": "Eine vorherige PSN-Verbindung wird noch bereinigt. Bitte gleich erneut versuchen.",
+        "psnConsoleBusy": "Die Konsole ist durch eine andere Remote-Sitzung belegt. Bitte später erneut versuchen.",
+        "psnConnectFailed": "Verbindung zur Konsole über PSN fehlgeschlagen. Remote Play und Netzwerk prüfen, dann erneut versuchen.",
+        "psnCancelled": "Verbindung abgebrochen",
+        "psnUnreachable": "Konsole nicht erreichbar. Stellen Sie sicher, dass sie eingeschaltet ist oder im Ruhemodus mit Netzwerkweckung.",
+        "psnLoginRequired": "PSN-Anmeldung abgelaufen. Bitte erneut bei PSN anmelden.",
+        "unknown": "Unbekannter Fehler",
+        "psnConsoleRpCrashed": "Remote Play auf der Konsole ist abgestürzt. Versetzen Sie die Konsole in den Ruhezustand und wecken Sie sie auf, oder starten Sie neu."
       }
     }
   }

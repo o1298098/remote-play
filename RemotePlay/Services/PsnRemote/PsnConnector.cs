@@ -81,9 +81,12 @@ namespace RemotePlay.Services.PsnRemote
     {
         // Only one connection at a time, to avoid creating multiple concurrent sessions for the same account
         private static readonly SemaphoreSlim ConnectionLock = new(1, 1);
+        private static readonly object InFlightGate = new();
+        private static CancellationTokenSource? InFlightCts;
 
         private static readonly TimeSpan SessionCreateTimeout = TimeSpan.FromSeconds(30);
         private static readonly TimeSpan ConsoleJoinTimeout = TimeSpan.FromSeconds(90);
+        private static readonly TimeSpan LockWaitTimeout = TimeSpan.FromSeconds(20);
 
         private const string WebRTCConfigKey = "webrtc.config";
 
@@ -113,43 +116,62 @@ namespace RemotePlay.Services.PsnRemote
                 throw new NotSupportedException("Only PS5 is supported for now");
             duid = duid.ToLowerInvariant();
 
+            // Cancel any connect still running after the client left mid-handshake, so the lock can be reclaimed
+            CancellationTokenSource myCts;
+            lock (InFlightGate)
+            {
+                try { InFlightCts?.Cancel(); } catch { }
+                try { InFlightCts?.Dispose(); } catch { }
+                myCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                InFlightCts = myCts;
+            }
+            var connectCt = myCts.Token;
+
             // Token problems must reach the caller so it can prompt the user to sign in again, so don't swallow them here
             string accessToken;
-            using (var scope = _scopeFactory.CreateScope())
+            try
             {
+                using var scope = _scopeFactory.CreateScope();
                 var psnRemoteService = scope.ServiceProvider.GetRequiredService<IPsnRemoteService>();
-                accessToken = await psnRemoteService.GetValidAccessTokenAsync(userId, username, ct);
+                accessToken = await psnRemoteService.GetValidAccessTokenAsync(userId, username, connectCt);
+                report("Get PSN token", true, null);
             }
-            report("Get PSN token", true, null);
-
-            if (!await ConnectionLock.WaitAsync(0, ct))
-                throw new InvalidOperationException("A PSN connection is already in progress or in use. Please try again later");
+            catch
+            {
+                ClearInFlight(myCts);
+                throw;
+            }
 
             PsnRemoteSessionClient? client = null;
             PsnPunchedChannel? channel = null;
+            var acquired = false;
             var handedOver = false;
             try
             {
+                acquired = await ConnectionLock.WaitAsync(LockWaitTimeout, connectCt);
+                if (!acquired)
+                    throw new InvalidOperationException("A PSN connection is already in progress or in use. Please try again later");
+
                 client = new PsnRemoteSessionClient(_httpClientFactory.CreateClient(), _logger, accessToken);
 
-                var fqdn = await client.GetWebSocketFqdnAsync(ct);
+                var fqdn = await client.GetWebSocketFqdnAsync(connectCt);
                 report("Get push server address", true, fqdn);
 
-                await client.ConnectWebSocketAsync(fqdn, ct);
+                await client.ConnectWebSocketAsync(fqdn, connectCt);
                 report("Connect push channel", true, null);
 
-                await client.CreateSessionAsync(ct);
+                await client.CreateSessionAsync(connectCt);
                 report("Create PSN session", true, $"sessionId={client.SessionId}");
 
                 // A successful session creation yields two notifications: session created (with the online ID) and client joined
                 var created = await client.WaitForNotificationAsync(
-                    n => n.Type == PsnNotificationType.SessionCreated, SessionCreateTimeout, "session created notification", ct);
+                    n => n.Type == PsnNotificationType.SessionCreated, SessionCreateTimeout, "session created notification", connectCt);
                 client.OnlineId = created.Json?["to"]?["onlineId"]?.GetValue<string>();
                 await client.WaitForNotificationAsync(
-                    n => n.Type == PsnNotificationType.MemberCreated, SessionCreateTimeout, "client joined notification", ct);
+                    n => n.Type == PsnNotificationType.MemberCreated, SessionCreateTimeout, "client joined notification", connectCt);
                 report("Session ready", true, $"onlineId={client.OnlineId}");
 
-                await client.StartSessionAsync(duid, platform, ct);
+                await client.StartSessionAsync(duid, platform, connectCt);
                 report("Request console to join session", true, "A console in standby will be woken up");
 
                 // Console joined: members/created carries the console's deviceUniqueId
@@ -158,11 +180,11 @@ namespace RemotePlay.Services.PsnRemote
                          && string.Equals(
                              n.Json?["body"]?["data"]?["members"]?[0]?["deviceUniqueId"]?.GetValue<string>(),
                              duid, StringComparison.OrdinalIgnoreCase),
-                    ConsoleJoinTimeout, "console to join the session (make sure the console is on, or in rest mode with 'Stay Connected to the Internet' and 'Enable Turning On PS5 from Network' enabled, and that Remote Play is enabled)", ct);
+                    ConsoleJoinTimeout, "console to join the session (make sure the console is on, or in rest mode with 'Stay Connected to the Internet' and 'Enable Turning On PS5 from Network' enabled, and that Remote Play is enabled)", connectCt);
                 report("Console joined session", true, null);
 
                 var customDataNotif = await client.WaitForNotificationAsync(
-                    n => n.Type == PsnNotificationType.CustomData1Updated, ConsoleJoinTimeout, "console customData1", ct);
+                    n => n.Type == PsnNotificationType.CustomData1Updated, ConsoleJoinTimeout, "console customData1", connectCt);
                 var customData1 = customDataNotif.Json?["body"]?["data"]?["customData1"]?.GetValue<string>();
                 var decoded = customData1 == null ? null : PsnRemoteSessionClient.DecodeCustomData1(customData1);
                 report("Received console customData1", decoded != null,
@@ -172,9 +194,9 @@ namespace RemotePlay.Services.PsnRemote
 
                 // Exchange OFFER/ACCEPT with the console, probe candidate addresses, and establish the control channel (UDP)
                 // Reuse WebRTC public IP / UDP port range so container-published ports stay reachable
-                var network = await ResolveHolepunchNetworkAsync(ct);
+                var network = await ResolveHolepunchNetworkAsync(connectCt);
                 var holepunch = new PsnHolepunch(client, _logger, duid, platform, network);
-                channel = await holepunch.PunchAsync(report, ct);
+                channel = await holepunch.PunchAsync(report, connectCt);
 
                 var rudp = new PsnRudp(channel.Socket, _logger);
 
@@ -183,7 +205,7 @@ namespace RemotePlay.Services.PsnRemote
                 try
                 {
                     regist = await PsnRegist.RunAsync(
-                        rudp, client.AccountId, channel.ClientLocalIp, decoded, client.Data1, client.Data2, ct);
+                        rudp, client.AccountId, channel.ClientLocalIp, decoded, client.Data1, client.Data2, connectCt);
                 }
                 catch (PsnRemoteException ex)
                 {
@@ -195,18 +217,22 @@ namespace RemotePlay.Services.PsnRemote
 
                 // Send a session init request with the registration key just obtained, to get the RP-Nonce needed for later encryption
                 var registKeyHex = NormalizeRegistKey(regist.RegistKey);
-                var remoteCounter = await rudp.HandshakeAsync(ct);
+                var remoteCounter = await rudp.HandshakeAsync(connectCt);
                 var request = BuildSessionInitRequest(channel.Peer, registKeyHex);
-                var (header, _, responseCounter) = await rudp.SendHttpRequestAsync(remoteCounter, request, ct);
+                var (header, _, responseCounter) = await rudp.SendHttpRequestAsync(remoteCounter, request, connectCt);
                 var statusLine = header.Split("\r\n", 2)[0];
                 var ok = statusLine.Contains(" 200", StringComparison.Ordinal);
                 report("Console responded to session request", ok, DescribeHttpHeader(header));
 
-                var finished = await rudp.FinishAsync(responseCounter, ct);
+                var finished = await rudp.FinishAsync(responseCounter, connectCt);
                 report("RUDP session close", finished, finished ? null : "FINISH not received (does not affect the result)");
 
                 if (!ok)
+                {
+                    if (RpApplicationReason.TryParse(header, out var reason))
+                        throw new PsnRemoteException(RpApplicationReason.ToUserMessage(reason));
                     throw new PsnRemoteException($"Console rejected the session request: {statusLine}");
+                }
 
                 var rpNonce = ParseNonce(header);
 
@@ -217,7 +243,7 @@ namespace RemotePlay.Services.PsnRemote
             }
             finally
             {
-                if (!handedOver)
+                if (acquired && !handedOver)
                 {
                     channel?.Dispose();
                     if (client != null)
@@ -225,9 +251,20 @@ namespace RemotePlay.Services.PsnRemote
                         try { await client.DisposeAsync(); } catch { }
                         report("PSN session cleaned up", true, null);
                     }
-                    ConnectionLock.Release();
+                    try { ConnectionLock.Release(); } catch (SemaphoreFullException) { }
                 }
+                ClearInFlight(myCts);
             }
+        }
+
+        private static void ClearInFlight(CancellationTokenSource myCts)
+        {
+            lock (InFlightGate)
+            {
+                if (ReferenceEquals(InFlightCts, myCts))
+                    InFlightCts = null;
+            }
+            try { myCts.Dispose(); } catch { }
         }
 
         private async Task<PsnHolepunchNetworkOptions> ResolveHolepunchNetworkAsync(CancellationToken ct)

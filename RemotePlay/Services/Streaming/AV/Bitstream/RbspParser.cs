@@ -20,6 +20,7 @@ namespace RemotePlay.Services.Streaming.AV.Bitstream
         public RbspParser(VlcParser nal, uint numBits, ILogger<RbspParser>? logger = null)
         {
             _logger = logger;
+            _nal = nal;
             _escaped = 0;
             _removed = 0;
 

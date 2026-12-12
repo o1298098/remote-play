@@ -63,6 +63,12 @@
       "5006": "喚醒失敗",
       "5007": "載入裝置設定失敗",
       "5008": "儲存裝置設定失敗",
+      "5101": "PSN 登入已過期，請重新登入後再試",
+      "5102": "上一路 PSN 連線仍在清理，請稍後再試",
+      "5103": "主機正被其他遠端工作階段占用，請稍後再試",
+      "5104": "無法透過 PSN 連線主機，請確認已開啟遠端遊玩且網路正常後重試",
+      "5105": "已取消連線",
+      "5106": "無法聯繫到主機。請確認主機已開機或待機連網，並允許從網路開機",
       "6001": "控制器未連接",
       "6002": "控制器連接失敗",
       "6003": "控制器啟動失敗",
@@ -73,7 +79,8 @@
       "8001": "延遲統計服務未啟用",
       "8002": "未找到該工作階段的延遲統計",
       "8003": "取得延遲統計失敗",
-      "8004": "記錄接收時間失敗"
+      "8004": "記錄接收時間失敗",
+      "5107": "主機端遠端遊玩服務已崩潰，請將主機進入待機後再喚醒，或重新開機後重試"
     }
   },
   "auth": {
@@ -435,11 +442,11 @@
         "DPAD_DOWN": "方向键 下",
         "DPAD_LEFT": "方向键 左",
         "DPAD_RIGHT": "方向键 右",
-      "OPTIONS": "選項鍵",
-      "SHARE": "分享鍵",
-      "TOUCHPAD": "觸控板",
-      "PS": "PS鍵"
-    },
+        "OPTIONS": "選項鍵",
+        "SHARE": "分享鍵",
+        "TOUCHPAD": "觸控板",
+        "PS": "PS鍵"
+      },
       "mouseButtons": {
         "0": "滑鼠左鍵",
         "1": "滑鼠中鍵",
@@ -623,6 +630,12 @@
     }
   },
   "streaming": {
+    "controllerMapping": {
+      "open": "手把對應",
+      "title": "手把對應",
+      "description": "點擊手把按鍵後按下鍵盤或滑鼠完成對應",
+      "done": "完成"
+    },
     "monitor": {
       "enable": "開啟監控",
       "disable": "關閉監控",
@@ -677,6 +690,18 @@
         "waitingReadyWithTime": "等待裝置就緒... ({{seconds}}秒)",
         "connecting": "正在連線...",
         "creatingSession": "正在建立工作階段...",
+        "connectingPsn": "正在透過 PSN 連線主機...",
+        "psnProgress": {
+          "token": "正在驗證 PSN 帳號...",
+          "push": "正在連線 PSN 推送服務...",
+          "session": "正在建立遠端工作階段...",
+          "wake": "正在喚醒主機並等待加入（可能需要一兩分鐘）...",
+          "joined": "主機已加入，正在準備連線...",
+          "network": "正在與主機建立網路通道...",
+          "register": "正在向主機註冊...",
+          "ready": "主機已就緒，即將開始串流...",
+          "stream": "正在啟動影音串流..."
+        },
         "connected": "已連線",
         "failed": "連線失敗"
       },
@@ -689,6 +714,7 @@
         "connectedTitle": "連線成功",
         "connectedDescription": "視訊串流已連線",
         "connectFailedTitle": "連線失敗",
+        "disconnectedTitle": "連線已中斷",
         "controllerFailedTitle": "控制器連線失敗",
         "streamFrozenTitle": "檢測到畫面卡頓",
         "streamFrozenDescription": "累计冻结帧 {{frozen}}，已恢复 {{recovered}} 帧，已嘗試重新取得關鍵幀。",
@@ -711,9 +737,20 @@
         "sessionIdMissing": "無法获取会话 ID",
         "offerCreateFailed": "建立 WebRTC Offer 失敗",
         "offerDataMissing": "Offer 响应格式錯誤：缺少資料",
-        "unknown": "未知錯誤"
+        "connectionFailed": "連線失敗",
+        "connectionTimeout": "連線逾時",
+        "sessionFailed": "建立工作階段失敗",
+        "offerFailed": "建立連線協商失敗",
+        "jsonParseFailed": "伺服器回應異常，請稍後重試",
+        "psnBusy": "上一路 PSN 連線仍在清理，請稍後再試",
+        "psnConsoleBusy": "主機正被其他遠端工作階段占用，請稍後再試",
+        "psnConnectFailed": "無法透過 PSN 連線主機，請確認已開啟遠端遊玩且網路正常後重試",
+        "psnCancelled": "已取消連線",
+        "psnUnreachable": "無法聯繫到主機。請確認主機已開機或待機連網，並允許從網路開機",
+        "psnLoginRequired": "PSN 登入已過期，請重新登入後再試",
+        "unknown": "未知錯誤",
+        "psnConsoleRpCrashed": "主機端遠端遊玩服務已崩潰，請將主機進入待機後再喚醒，或重新開機後重試"
       }
     }
   }
 }
-

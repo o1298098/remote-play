@@ -49,7 +49,7 @@ export function StreamingHeader({
           <span className="font-semibold text-base">
             {deviceName || t('streaming.header.unnamedDevice')}
           </span>
-          <span className="text-xs uppercase tracking-wide">
+          <span className="max-w-[min(28rem,70vw)] text-xs tracking-wide text-white/70">
             {connectionState}
           </span>
         </div>
