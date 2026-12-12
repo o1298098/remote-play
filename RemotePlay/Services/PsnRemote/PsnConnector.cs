@@ -1,4 +1,9 @@
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Options;
+using Newtonsoft.Json.Linq;
 using RemotePlay.Contracts.Services;
+using RemotePlay.Models.Configuration;
+using RemotePlay.Models.Context;
 using System.Net;
 using System.Text;
 
@@ -80,15 +85,23 @@ namespace RemotePlay.Services.PsnRemote
         private static readonly TimeSpan SessionCreateTimeout = TimeSpan.FromSeconds(30);
         private static readonly TimeSpan ConsoleJoinTimeout = TimeSpan.FromSeconds(90);
 
+        private const string WebRTCConfigKey = "webrtc.config";
+
         private readonly ILogger<PsnConnector> _logger;
         private readonly IServiceScopeFactory _scopeFactory;
         private readonly IHttpClientFactory _httpClientFactory;
+        private readonly WebRTCConfig _webrtcDefaults;
 
-        public PsnConnector(ILogger<PsnConnector> logger, IServiceScopeFactory scopeFactory, IHttpClientFactory httpClientFactory)
+        public PsnConnector(
+            ILogger<PsnConnector> logger,
+            IServiceScopeFactory scopeFactory,
+            IHttpClientFactory httpClientFactory,
+            IOptions<WebRTCConfig> webrtcOptions)
         {
             _logger = logger;
             _scopeFactory = scopeFactory;
             _httpClientFactory = httpClientFactory;
+            _webrtcDefaults = webrtcOptions.Value ?? new WebRTCConfig();
         }
 
         public async Task<PsnLiveConnection> ConnectAsync(
@@ -158,7 +171,9 @@ namespace RemotePlay.Services.PsnRemote
                     throw new PsnRemoteException("Unable to decode the console's customData1");
 
                 // Exchange OFFER/ACCEPT with the console, probe candidate addresses, and establish the control channel (UDP)
-                var holepunch = new PsnHolepunch(client, _logger, duid, platform);
+                // Reuse WebRTC public IP / UDP port range so container-published ports stay reachable
+                var network = await ResolveHolepunchNetworkAsync(ct);
+                var holepunch = new PsnHolepunch(client, _logger, duid, platform, network);
                 channel = await holepunch.PunchAsync(report, ct);
 
                 var rudp = new PsnRudp(channel.Socket, _logger);
@@ -213,6 +228,63 @@ namespace RemotePlay.Services.PsnRemote
                     ConnectionLock.Release();
                 }
             }
+        }
+
+        private async Task<PsnHolepunchNetworkOptions> ResolveHolepunchNetworkAsync(CancellationToken ct)
+        {
+            var publicIp = _webrtcDefaults.PublicIp;
+            var portMin = _webrtcDefaults.IcePortMin;
+            var portMax = _webrtcDefaults.IcePortMax;
+
+            try
+            {
+                using var scope = _scopeFactory.CreateScope();
+                var db = scope.ServiceProvider.GetRequiredService<RPContext>();
+                var setting = await db.Settings
+                    .AsNoTracking()
+                    .FirstOrDefaultAsync(s => s.Key == WebRTCConfigKey, ct);
+
+                JObject? json = null;
+                if (setting?.ValueJson != null)
+                    json = setting.ValueJson;
+                else if (!string.IsNullOrWhiteSpace(setting?.Value))
+                    json = JObject.Parse(setting.Value!);
+
+                if (json != null)
+                {
+                    var ip = json["publicIp"]?.ToString() ?? json["PublicIp"]?.ToString();
+                    if (!string.IsNullOrWhiteSpace(ip))
+                        publicIp = ip;
+
+                    var minToken = json["icePortMin"] ?? json["IcePortMin"];
+                    if (minToken != null && minToken.Type == JTokenType.Integer)
+                        portMin = minToken.Value<int>();
+
+                    var maxToken = json["icePortMax"] ?? json["IcePortMax"];
+                    if (maxToken != null && maxToken.Type == JTokenType.Integer)
+                        portMax = maxToken.Value<int>();
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "Failed to load WebRTC settings for PSN holepunch; using defaults");
+            }
+
+            if (portMin.HasValue || portMax.HasValue || !string.IsNullOrWhiteSpace(publicIp))
+            {
+                _logger.LogInformation(
+                    "PSN holepunch network: publicIp={PublicIp}, udpPorts={Min}-{Max}",
+                    string.IsNullOrWhiteSpace(publicIp) ? "(none)" : publicIp,
+                    portMin?.ToString() ?? "*",
+                    portMax?.ToString() ?? "*");
+            }
+
+            return new PsnHolepunchNetworkOptions
+            {
+                PublicIp = publicIp,
+                UdpPortMin = portMin,
+                UdpPortMax = portMax
+            };
         }
 
         private static byte[] ParseNonce(string header)

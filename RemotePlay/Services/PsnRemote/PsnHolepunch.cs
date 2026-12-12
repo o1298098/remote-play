@@ -8,6 +8,17 @@ using System.Text.Json.Nodes;
 
 namespace RemotePlay.Services.PsnRemote
 {
+    /// <summary>
+    /// Optional network settings for PSN holepunch in container/NAT deployments.
+    /// Reuses the WebRTC public IP and UDP port range that the host already publishes.
+    /// </summary>
+    internal sealed class PsnHolepunchNetworkOptions
+    {
+        public string? PublicIp { get; init; }
+        public int? UdpPortMin { get; init; }
+        public int? UdpPortMax { get; init; }
+    }
+
     /// <summary>A network candidate address advertised by the console or by us</summary>
     internal sealed class PsnCandidate
     {
@@ -131,6 +142,7 @@ namespace RemotePlay.Services.PsnRemote
         private readonly ILogger _logger;
         private readonly string _duid;
         private readonly string _platform;
+        private readonly PsnHolepunchNetworkOptions _network;
 
         private readonly ushort _sidLocal = (ushort)RandomNumberGenerator.GetInt32(0x10000);
         private readonly byte[] _hashedIdLocal = RandomNumberGenerator.GetBytes(20);
@@ -144,12 +156,15 @@ namespace RemotePlay.Services.PsnRemote
             m.ReqId == _previousOfferReqId
             && string.Equals((string?)m.ConnRequest?["localHashedId"], _previousOfferHashedId, StringComparison.Ordinal);
 
-        public PsnHolepunch(PsnRemoteSessionClient client, ILogger logger, string duid, string platform)
+        public PsnHolepunch(
+            PsnRemoteSessionClient client, ILogger logger, string duid, string platform,
+            PsnHolepunchNetworkOptions? network = null)
         {
             _client = client;
             _logger = logger;
             _duid = duid;
             _platform = platform;
+            _network = network ?? new PsnHolepunchNetworkOptions();
         }
 
         /// <summary>
@@ -185,6 +200,7 @@ namespace RemotePlay.Services.PsnRemote
             try
             {
                 // 2. Prepare the local socket and candidate addresses
+                // In container/NAT deployments only specific UDP ports are published; bind into that range when configured
                 socket = CreateUdpSocket();
                 var localPort = ((IPEndPoint)socket.LocalEndPoint!).Port;
 
@@ -192,7 +208,9 @@ namespace RemotePlay.Services.PsnRemote
                 var stun = await QueryStunAsync(socket, ct);
                 var ourCandidates = BuildOurCandidates(lanIp, localPort, stun);
                 report("Prepared local candidate addresses", true,
-                    $"local port {localPort}; " + string.Join(", ", ourCandidates.Select(c => c.ToString()))
+                    $"local port {localPort}"
+                    + (!string.IsNullOrWhiteSpace(_network.PublicIp) ? $"; publicIp={_network.PublicIp}" : "")
+                    + "; " + string.Join(", ", ourCandidates.Select(c => c.ToString()))
                     + (stun == null ? " (STUN unavailable, LAN only)" : ""));
 
                 // 3. Send our own OFFER and wait for the console to acknowledge it
@@ -316,25 +334,62 @@ namespace RemotePlay.Services.PsnRemote
         // Local network
         // ------------------------------------------------------------------
 
-        private static Socket CreateUdpSocket()
+        private Socket CreateUdpSocket()
         {
-            var socket = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
-            try
+            var ports = EnumerateBindPorts();
+            SocketException? lastBindError = null;
+
+            foreach (var port in ports)
             {
-                socket.Bind(new IPEndPoint(IPAddress.Any, 0));
-                if (OperatingSystem.IsWindows())
+                var socket = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+                try
                 {
-                    // On Windows, an unreachable peer makes later receives throw ConnectionReset; disable that here
-                    const int SioUdpConnReset = -1744830452;
-                    socket.IOControl(SioUdpConnReset, new byte[] { 0 }, null);
+                    socket.Bind(new IPEndPoint(IPAddress.Any, port));
+                    if (OperatingSystem.IsWindows())
+                    {
+                        // On Windows, an unreachable peer makes later receives throw ConnectionReset; disable that here
+                        const int SioUdpConnReset = -1744830452;
+                        socket.IOControl(SioUdpConnReset, new byte[] { 0 }, null);
+                    }
+                    if (port != 0)
+                        _logger.LogInformation("PSN holepunch UDP bound to port {Port}", port);
+                    return socket;
                 }
-                return socket;
+                catch (SocketException ex) when (port != 0)
+                {
+                    lastBindError = ex;
+                    socket.Dispose();
+                }
+                catch
+                {
+                    socket.Dispose();
+                    throw;
+                }
             }
-            catch
+
+            throw new PsnRemoteException(
+                lastBindError == null
+                    ? "Unable to bind a UDP socket for PSN holepunch"
+                    : $"Unable to bind a UDP port in the configured range for PSN holepunch: {lastBindError.Message}",
+                lastBindError);
+        }
+
+        private IEnumerable<int> EnumerateBindPorts()
+        {
+            var min = _network.UdpPortMin;
+            var max = _network.UdpPortMax;
+            if (!min.HasValue || !max.HasValue || min.Value <= 0 || max.Value < min.Value)
             {
-                socket.Dispose();
-                throw;
+                yield return 0; // OS ephemeral port
+                yield break;
             }
+
+            var start = Math.Clamp(min.Value, 1, 65535);
+            var end = Math.Clamp(max.Value, start, 65535);
+            var count = end - start + 1;
+            var offset = RandomNumberGenerator.GetInt32(count);
+            for (var i = 0; i < count; i++)
+                yield return start + ((offset + i) % count);
         }
 
         /// <summary>
@@ -373,19 +428,48 @@ namespace RemotePlay.Services.PsnRemote
             }
         }
 
-        private static List<PsnCandidate> BuildOurCandidates(string lanIp, int localPort, IPEndPoint? stun)
+        private List<PsnCandidate> BuildOurCandidates(string lanIp, int localPort, IPEndPoint? stun)
         {
             var local = new PsnCandidate { Type = "LOCAL", Addr = lanIp, Port = localPort };
+            var publicIp = _network.PublicIp?.Trim();
+            var hasPublicIp = !string.IsNullOrWhiteSpace(publicIp)
+                              && IPAddress.TryParse(publicIp, out var parsed)
+                              && parsed.AddressFamily == AddressFamily.InterNetwork
+                              && !IsPrivateAddress(publicIp);
+
+            // Container/NAT: advertise the published public IP + bound port. The STUN mapped port is often
+            // an unpublished host/Docker NAT port and is unreachable from the console.
+            if (hasPublicIp)
+            {
+                var list = new List<PsnCandidate>
+                {
+                    new() { Type = "STATIC", Addr = publicIp!, Port = localPort },
+                    local
+                };
+                if (stun != null
+                    && stun.Port == localPort
+                    && !string.Equals(stun.Address.ToString(), publicIp, StringComparison.OrdinalIgnoreCase))
+                {
+                    list.Insert(0, new PsnCandidate { Type = "STUN", Addr = stun.Address.ToString(), Port = stun.Port });
+                }
+                else if (stun != null && stun.Port != localPort)
+                {
+                    _logger.LogInformation(
+                        "Ignoring STUN mapped port {MappedPort} (bound {LocalPort}); using configured public IP {PublicIp}:{LocalPort}",
+                        stun.Port, localPort, publicIp);
+                }
+                return list;
+            }
 
             if (stun == null)
                 return new List<PsnCandidate> { new() { Type = "STATIC", Addr = lanIp, Port = localPort }, local };
 
-            var list = new List<PsnCandidate>();
+            var fallback = new List<PsnCandidate>();
             if (stun.Port != localPort)
-                list.Add(new PsnCandidate { Type = "STUN", Addr = stun.Address.ToString(), Port = stun.Port });
-            list.Add(new PsnCandidate { Type = "STATIC", Addr = stun.Address.ToString(), Port = localPort });
-            list.Add(local);
-            return list;
+                fallback.Add(new PsnCandidate { Type = "STUN", Addr = stun.Address.ToString(), Port = stun.Port });
+            fallback.Add(new PsnCandidate { Type = "STATIC", Addr = stun.Address.ToString(), Port = localPort });
+            fallback.Add(local);
+            return fallback;
         }
 
         private static bool IsPrivateAddress(string addr)
