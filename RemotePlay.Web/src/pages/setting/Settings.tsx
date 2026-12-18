@@ -1,26 +1,32 @@
-import { useState, useEffect } from 'react'
+import { useEffect } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import { useTranslation } from 'react-i18next'
 import { useAuth } from '@/hooks/use-auth'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
-import { ArrowLeft, Gamepad2, Server, Settings as SettingsIcon } from 'lucide-react'
+import { ArrowLeft, Gamepad2, LineChart, Server, Settings as SettingsIcon } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import TurnServerSettingsTab from './components/TurnServerSettingsTab'
 import WebRTCSettingsTab from './components/WebRTCSettingsTab'
+import DiagnosticsChartsTab from './components/DiagnosticsChartsTab'
 import ControllerMapping from './ControllerMapping'
 
-type SettingsTab = 'controller' | 'turn-server' | 'webrtc'
+type SettingsTab = 'controller' | 'turn-server' | 'webrtc' | 'diagnostics'
+
+const SETTINGS_TABS: SettingsTab[] = ['controller', 'turn-server', 'webrtc', 'diagnostics']
+
+function resolveSettingsTab(value: string | null): SettingsTab {
+  return value && SETTINGS_TABS.includes(value as SettingsTab)
+    ? (value as SettingsTab)
+    : 'controller'
+}
 
 export default function Settings() {
   const { t } = useTranslation()
   const navigate = useNavigate()
   const { isAuthenticated } = useAuth()
   const [searchParams, setSearchParams] = useSearchParams()
-  const [activeTab, setActiveTab] = useState<SettingsTab>(() => {
-    const tab = searchParams.get('tab') as SettingsTab
-    return tab && ['controller', 'turn-server', 'webrtc'].includes(tab) ? tab : 'controller'
-  })
+  const activeTab = resolveSettingsTab(searchParams.get('tab'))
 
   useEffect(() => {
     if (!isAuthenticated) {
@@ -29,8 +35,16 @@ export default function Settings() {
   }, [isAuthenticated, navigate])
 
   useEffect(() => {
-    setSearchParams({ tab: activeTab }, { replace: true })
-  }, [activeTab, setSearchParams])
+    const raw = searchParams.get('tab')
+    if (!raw || !SETTINGS_TABS.includes(raw as SettingsTab)) {
+      setSearchParams({ tab: 'controller' }, { replace: true })
+    }
+  }, [searchParams, setSearchParams])
+
+  const setActiveTab = (tab: SettingsTab) => {
+    if (tab === activeTab) return
+    setSearchParams({ tab }, { replace: true })
+  }
 
   const tabs: Array<{ id: SettingsTab; label: string; icon: typeof Gamepad2 }> = [
     {
@@ -47,6 +61,11 @@ export default function Settings() {
       id: 'webrtc',
       label: t('devices.settings.tabs.webrtc.label'),
       icon: SettingsIcon,
+    },
+    {
+      id: 'diagnostics',
+      label: t('devices.settings.tabs.diagnostics.label'),
+      icon: LineChart,
     },
   ]
 
@@ -114,6 +133,7 @@ export default function Settings() {
           )}
           {activeTab === 'turn-server' && <TurnServerSettingsTab />}
           {activeTab === 'webrtc' && <WebRTCSettingsTab />}
+          {activeTab === 'diagnostics' && <DiagnosticsChartsTab />}
         </div>
       </div>
     </div>
