@@ -270,6 +270,63 @@
         "webrtc": {
           "label": "WebRTC 配置",
           "description": "配置 WebRTC 网络参数"
+        },
+        "diagnostics": {
+          "label": "串流诊断",
+          "description": "查看已采集的串流诊断数据"
+        }
+      },
+      "diagnosticsCharts": {
+        "title": "串流诊断",
+        "description": "查看客户端与服务端诊断采样，用于排查卡顿与队列堆积。",
+        "range": "时间范围",
+        "range15m": "最近 15 分钟",
+        "range1h": "最近 1 小时",
+        "range6h": "最近 6 小时",
+        "range24h": "最近 24 小时",
+        "source": "数据来源",
+        "sourceAll": "全部",
+        "sourceClient": "客户端",
+        "sourceServer": "服务端",
+        "session": "会话",
+        "sessionAll": "全部会话",
+        "autoRefresh": "自动刷新",
+        "refresh": "刷新",
+        "export": "导出",
+        "exportCsv": "导出 CSV",
+        "exportJson": "导出 JSON",
+        "exportSuccess": "导出成功",
+        "exportSuccessDescription": "已导出 {{count}} 条采样（{{format}}）",
+        "exportEmpty": "没有可导出的数据",
+        "exportEmptyDescription": "请先选择有数据的时间范围或会话",
+        "loading": "加载诊断数据中...",
+        "loadFailed": "加载失败",
+        "loadFailedDescription": "无法加载诊断采样数据",
+        "empty": "该时间范围内暂无数据",
+        "summaryCount": "样本数",
+        "summarySessions": "会话数",
+        "summaryWindow": "时间窗",
+        "captureOn": "采集已开启 · 已写入 {{written}} 条 · 保留 {{retention}} 天",
+        "captureOff": "采集已关闭（历史数据仍可查看）",
+        "charts": {
+          "jitter": "客户端缓冲 / 抖动（ms）",
+          "fps": "帧率（FPS）",
+          "queue": "服务端队列",
+          "bitrate": "码率与丢弃"
+        },
+        "metrics": {
+          "jitterBufferMs": "Jitter Buffer",
+          "jitterBufferTargetMs": "Buffer Target",
+          "rtpJitterMs": "RTP Jitter",
+          "decodeFps": "解码 FPS",
+          "presentFps": "呈现 FPS",
+          "queueAgeAvgMs": "队列平均等待 ms",
+          "queueAgeMaxMs": "队列最大等待 ms",
+          "queueDepth": "队列深度",
+          "bitrateKbps": "码率 kbps",
+          "droppedTotal": "服务端丢弃",
+          "framesDropped": "客户端丢帧",
+          "packetsLost": "丢包"
         }
       },
       "turnServer": {
@@ -346,6 +403,7 @@
         "diagnosticsCaptureFailed": "切换诊断采集失败",
         "diagnosticsCaptureFailedDescription": "无法更新诊断采集开关",
         "diagnosticsCaptureStatus": "已写入 {{written}} 条，保留 {{retention}} 天",
+        "viewDiagnosticsCharts": "查看串流诊断",
         "jitterBufferTitle": "Jitter Buffer 策略",
         "jitterBufferHint": "控制浏览器播放缓冲目标；保存后对新串流会话生效。",
         "jitterBufferMode": {

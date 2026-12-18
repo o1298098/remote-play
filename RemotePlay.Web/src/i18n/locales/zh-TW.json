@@ -269,6 +269,63 @@
         "webrtc": {
           "label": "WebRTC 設定",
           "description": "設定 WebRTC 網路參數"
+        },
+        "diagnostics": {
+          "label": "串流診斷",
+          "description": "查看已採集的串流診斷資料"
+        }
+      },
+      "diagnosticsCharts": {
+        "title": "串流診斷",
+        "description": "查看用戶端與伺服器診斷取樣，用於排查卡頓與佇列堆積。",
+        "range": "時間範圍",
+        "range15m": "最近 15 分鐘",
+        "range1h": "最近 1 小時",
+        "range6h": "最近 6 小時",
+        "range24h": "最近 24 小時",
+        "source": "資料來源",
+        "sourceAll": "全部",
+        "sourceClient": "用戶端",
+        "sourceServer": "伺服器",
+        "session": "工作階段",
+        "sessionAll": "全部工作階段",
+        "autoRefresh": "自動重新整理",
+        "refresh": "重新整理",
+        "export": "匯出",
+        "exportCsv": "匯出 CSV",
+        "exportJson": "匯出 JSON",
+        "exportSuccess": "匯出成功",
+        "exportSuccessDescription": "已匯出 {{count}} 筆取樣（{{format}}）",
+        "exportEmpty": "沒有可匯出的資料",
+        "exportEmptyDescription": "請先選擇有資料的時間範圍或工作階段",
+        "loading": "載入診斷資料中...",
+        "loadFailed": "載入失敗",
+        "loadFailedDescription": "無法載入診斷取樣資料",
+        "empty": "該時間範圍內暫無資料",
+        "summaryCount": "樣本數",
+        "summarySessions": "工作階段數",
+        "summaryWindow": "時間窗",
+        "captureOn": "採集已開啟 · 已寫入 {{written}} 筆 · 保留 {{retention}} 天",
+        "captureOff": "採集已關閉（歷史資料仍可查看）",
+        "charts": {
+          "jitter": "用戶端緩衝 / 抖動（ms）",
+          "fps": "幀率（FPS）",
+          "queue": "伺服器佇列",
+          "bitrate": "位元率與丟棄"
+        },
+        "metrics": {
+          "jitterBufferMs": "Jitter Buffer",
+          "jitterBufferTargetMs": "Buffer Target",
+          "rtpJitterMs": "RTP Jitter",
+          "decodeFps": "解碼 FPS",
+          "presentFps": "呈現 FPS",
+          "queueAgeAvgMs": "佇列平均等待 ms",
+          "queueAgeMaxMs": "佇列最大等待 ms",
+          "queueDepth": "佇列深度",
+          "bitrateKbps": "位元率 kbps",
+          "droppedTotal": "伺服器丟棄",
+          "framesDropped": "用戶端丟幀",
+          "packetsLost": "丟包"
         }
       },
       "turnServer": {
@@ -345,6 +402,7 @@
         "diagnosticsCaptureFailed": "切換診斷採集失敗",
         "diagnosticsCaptureFailedDescription": "無法更新診斷採集開關",
         "diagnosticsCaptureStatus": "已寫入 {{written}} 筆，保留 {{retention}} 天",
+        "viewDiagnosticsCharts": "查看串流診斷",
         "jitterBufferTitle": "Jitter Buffer 策略",
         "jitterBufferHint": "控制瀏覽器播放緩衝目標；儲存後對新串流工作階段生效。",
         "jitterBufferMode": {

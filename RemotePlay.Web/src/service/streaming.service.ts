@@ -263,6 +263,25 @@ export const streamingService = {
   },
 
   /**
+   * 查询串流诊断采样（默认最近 15 分钟）
+   */
+  getDiagnosticsSamples: async (
+    params: DiagnosticsSamplesQuery = {}
+  ): Promise<ApiResponse<DiagnosticsSamplesResponse>> => {
+    const search = new URLSearchParams()
+    if (params.sessionId) search.set('sessionId', params.sessionId)
+    if (params.source) search.set('source', params.source)
+    if (params.from) search.set('from', params.from)
+    if (params.to) search.set('to', params.to)
+    if (params.take != null) search.set('take', String(params.take))
+    const qs = search.toString()
+    return apiRequest<DiagnosticsSamplesResponse>(
+      `/streaming/diagnostics/samples${qs ? `?${qs}` : ''}`,
+      { method: 'GET' }
+    )
+  },
+
+  /**
    * 获取 jitter buffer / playout-delay 偏好
    */
   getJitterBufferPreference: async (): Promise<ApiResponse<JitterBufferPreferenceDto>> => {
@@ -303,4 +322,59 @@ export interface DiagnosticsCaptureStatus {
   writtenSamples: number
   lastClientSampleAt?: string | null
   lastServerSampleAt?: string | null
+}
+
+export interface DiagnosticsSamplesQuery {
+  sessionId?: string
+  source?: 'client' | 'server' | string
+  from?: string
+  to?: string
+  take?: number
+}
+
+export interface DiagnosticsSample {
+  id: string
+  sessionId: string
+  source: string
+  capturedAt: string
+  queueAgeAvgMs?: number | null
+  queueAgeMaxMs?: number | null
+  queueDepth?: number | null
+  queueDepthMax?: number | null
+  sendVideoMaxMs?: number | null
+  framesWindow?: number | null
+  bitrateKbps?: number | null
+  droppedTotal?: number | null
+  waitingForIdr?: boolean | null
+  rtpClockMs?: number | null
+  wallClockMs?: number | null
+  timelineDriftMs?: number | null
+  jitterBufferMs?: number | null
+  rtpJitterMs?: number | null
+  decodeFps?: number | null
+  presentFps?: number | null
+  jitterBufferTargetMs?: number | null
+  playoutDelayHintMs?: number | null
+  videoWaiting?: boolean | null
+  waitingEventCount?: number | null
+  documentHidden?: boolean | null
+  videoReadyState?: number | null
+  videoPaused?: boolean | null
+  packetsLost?: number | null
+  framesDropped?: number | null
+  freezeCount?: number | null
+  nackCount?: number | null
+  frameWidth?: number | null
+  frameHeight?: number | null
+  decoder?: string | null
+  codec?: string | null
+  connectionState?: string | null
+  extra?: Record<string, unknown> | null
+}
+
+export interface DiagnosticsSamplesResponse {
+  from: string
+  to: string
+  count: number
+  samples: DiagnosticsSample[]
 }

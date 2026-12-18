@@ -270,6 +270,63 @@
         "webrtc": {
           "label": "WebRTC Settings",
           "description": "Configure WebRTC network parameters"
+        },
+        "diagnostics": {
+          "label": "Streaming Diagnostics",
+          "description": "View collected streaming diagnostics"
+        }
+      },
+      "diagnosticsCharts": {
+        "title": "Streaming Diagnostics",
+        "description": "Inspect client and server diagnostic samples to troubleshoot stuttering and queue buildup.",
+        "range": "Time range",
+        "range15m": "Last 15 minutes",
+        "range1h": "Last 1 hour",
+        "range6h": "Last 6 hours",
+        "range24h": "Last 24 hours",
+        "source": "Source",
+        "sourceAll": "All",
+        "sourceClient": "Client",
+        "sourceServer": "Server",
+        "session": "Session",
+        "sessionAll": "All sessions",
+        "autoRefresh": "Auto-refresh",
+        "refresh": "Refresh",
+        "export": "Export",
+        "exportCsv": "Export CSV",
+        "exportJson": "Export JSON",
+        "exportSuccess": "Export successful",
+        "exportSuccessDescription": "Exported {{count}} samples ({{format}})",
+        "exportEmpty": "Nothing to export",
+        "exportEmptyDescription": "Pick a time range or session that has data first",
+        "loading": "Loading diagnostics...",
+        "loadFailed": "Load failed",
+        "loadFailedDescription": "Unable to load diagnostic samples",
+        "empty": "No data in this time range",
+        "summaryCount": "Samples",
+        "summarySessions": "Sessions",
+        "summaryWindow": "Window",
+        "captureOn": "Capture on · {{written}} written · retain {{retention}} days",
+        "captureOff": "Capture off (historical data still available)",
+        "charts": {
+          "jitter": "Client buffer / jitter (ms)",
+          "fps": "Frame rate (FPS)",
+          "queue": "Server queue",
+          "bitrate": "Bitrate & drops"
+        },
+        "metrics": {
+          "jitterBufferMs": "Jitter Buffer",
+          "jitterBufferTargetMs": "Buffer Target",
+          "rtpJitterMs": "RTP Jitter",
+          "decodeFps": "Decode FPS",
+          "presentFps": "Present FPS",
+          "queueAgeAvgMs": "Queue age avg ms",
+          "queueAgeMaxMs": "Queue age max ms",
+          "queueDepth": "Queue depth",
+          "bitrateKbps": "Bitrate kbps",
+          "droppedTotal": "Server drops",
+          "framesDropped": "Client frames dropped",
+          "packetsLost": "Packets lost"
         }
       },
       "turnServer": {
@@ -346,6 +403,7 @@
         "diagnosticsCaptureFailed": "Failed to toggle diagnostics capture",
         "diagnosticsCaptureFailedDescription": "Unable to update diagnostics capture setting",
         "diagnosticsCaptureStatus": "{{written}} samples written, retention {{retention}} days",
+        "viewDiagnosticsCharts": "View streaming diagnostics",
         "jitterBufferTitle": "Jitter Buffer Policy",
         "jitterBufferHint": "Controls the browser playout buffer target. Applies to new streaming sessions after save.",
         "jitterBufferMode": {

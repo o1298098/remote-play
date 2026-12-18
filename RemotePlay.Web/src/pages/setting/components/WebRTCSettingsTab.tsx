@@ -1,11 +1,12 @@
 import { useState, useEffect } from 'react'
+import { useNavigate } from 'react-router-dom'
 import { useTranslation } from 'react-i18next'
 import { useToast } from '@/hooks/use-toast'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Label } from '@/components/ui/label'
 import { Input } from '@/components/ui/input'
-import { Save, Settings } from 'lucide-react'
+import { LineChart, Save, Settings } from 'lucide-react'
 import {
   streamingService,
   type DiagnosticsCaptureStatus,
@@ -20,6 +21,7 @@ import {
 
 export default function WebRTCSettingsTab() {
   const { t } = useTranslation()
+  const navigate = useNavigate()
   const { toast } = useToast()
   const [config, setConfig] = useState<WebRTCConfig>({
     publicIp: '',
@@ -317,8 +319,8 @@ export default function WebRTCSettingsTab() {
             />
           </div>
 
-          <div className="flex items-center justify-between pt-4 border-t">
-            <div className="space-y-0.5 pr-4">
+          <div className="flex items-center justify-between pt-4 border-t gap-3">
+            <div className="space-y-0.5 pr-4 min-w-0 flex-1">
               <Label htmlFor="diagnosticsCapture" className="text-base">
                 {t('devices.settings.webrtc.diagnosticsCapture')}
               </Label>
@@ -333,6 +335,16 @@ export default function WebRTCSettingsTab() {
                   })}
                 </p>
               )}
+              <Button
+                type="button"
+                variant="link"
+                size="sm"
+                className="h-auto px-0 mt-1 text-xs"
+                onClick={() => navigate('/settings?tab=diagnostics')}
+              >
+                <LineChart className="mr-1 h-3.5 w-3.5" />
+                {t('devices.settings.webrtc.viewDiagnosticsCharts')}
+              </Button>
             </div>
             <input
               id="diagnosticsCapture"
@@ -340,7 +352,7 @@ export default function WebRTCSettingsTab() {
               checked={diagnosticsCapture?.enabled ?? false}
               disabled={isDiagnosticsToggling || isSaving}
               onChange={(e) => void handleDiagnosticsCaptureToggle(e.target.checked)}
-              className="h-4 w-4 rounded border-gray-300 text-blue-600 focus:ring-blue-500 disabled:opacity-50"
+              className="h-4 w-4 rounded border-gray-300 text-blue-600 focus:ring-blue-500 disabled:opacity-50 flex-shrink-0"
             />
           </div>
 
