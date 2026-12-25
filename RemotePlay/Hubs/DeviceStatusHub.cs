@@ -1,6 +1,7 @@
 using Microsoft.AspNetCore.SignalR;
 using Microsoft.EntityFrameworkCore;
 using RemotePlay.Models.Context;
+using RemotePlay.Services.Device;
 using System.Security.Claims;
 
 namespace RemotePlay.Hubs
@@ -14,11 +15,16 @@ namespace RemotePlay.Hubs
         private const string UserGroupPrefix = "user:";
         private readonly ILogger<DeviceStatusHub> _logger;
         private readonly IServiceProvider _serviceProvider;
+        private readonly DeviceStatusRefreshSignal _refreshSignal;
 
-        public DeviceStatusHub(ILogger<DeviceStatusHub> logger, IServiceProvider serviceProvider)
+        public DeviceStatusHub(
+            ILogger<DeviceStatusHub> logger,
+            IServiceProvider serviceProvider,
+            DeviceStatusRefreshSignal refreshSignal)
         {
             _logger = logger;
             _serviceProvider = serviceProvider;
+            _refreshSignal = refreshSignal;
         }
 
         /// <summary>
@@ -35,6 +41,8 @@ namespace RemotePlay.Hubs
                 var groupName = GetUserGroupName(userId);
                 await Groups.AddToGroupAsync(Context.ConnectionId, groupName);
                 _logger.LogDebug("Connection {ConnectionId} joined user group {GroupName}", Context.ConnectionId, groupName);
+
+                _refreshSignal.AddWatcher(Context.ConnectionId);
             }
             else
             {
@@ -44,6 +52,12 @@ namespace RemotePlay.Hubs
             // 连接时立即发送当前已注册设备的状态
             // 如果用户未认证，SendRegisteredDevicesStatusAsync 会发送错误消息
             await SendRegisteredDevicesStatusAsync();
+
+            // 数据库中的状态可能已过期，立即扫描一次，有变化会再推送
+            if (!string.IsNullOrEmpty(userId))
+            {
+                _refreshSignal.RequestRefresh();
+            }
             
             await base.OnConnectedAsync();
         }
@@ -62,6 +76,8 @@ namespace RemotePlay.Hubs
                 _logger.LogInformation("DeviceStatusHub connection closed: ConnectionId={ConnectionId}", Context.ConnectionId);
             }
 
+            _refreshSignal.RemoveWatcher(Context.ConnectionId);
+
             var userId = Context.User?.FindFirst(ClaimTypes.NameIdentifier)?.Value;
             if (!string.IsNullOrEmpty(userId))
             {
@@ -79,6 +95,7 @@ namespace RemotePlay.Hubs
         public async Task GetRegisteredDevicesStatus()
         {
             await SendRegisteredDevicesStatusAsync();
+            _refreshSignal.RequestRefresh();
         }
 
         /// <summary>
