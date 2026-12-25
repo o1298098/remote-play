@@ -37,14 +37,26 @@ namespace RemotePlay.Services.Device
             _logger = logger;
         }
 
-        public async Task<List<ConsoleInfo>> DiscoverDevicesAsync(int timeoutMs = 2000, CancellationToken cancellationToken = default)
+        public Task<List<ConsoleInfo>> DiscoverDevicesAsync(int timeoutMs = 2000, CancellationToken cancellationToken = default)
+            => DiscoverDevicesCoreAsync(null, timeoutMs, cancellationToken);
+
+        public Task<List<ConsoleInfo>> DiscoverDevicesAsync(
+            IReadOnlyCollection<string> expectedHostIds,
+            int timeoutMs = 2000,
+            CancellationToken cancellationToken = default)
+            => DiscoverDevicesCoreAsync(expectedHostIds, timeoutMs, cancellationToken);
+
+        private async Task<List<ConsoleInfo>> DiscoverDevicesCoreAsync(
+            IReadOnlyCollection<string>? expectedHostIds,
+            int timeoutMs,
+            CancellationToken cancellationToken)
         {
             try
             {
                 var targets = GetBroadcastAddresses();
                 targets.Add(IPAddress.Broadcast);
 
-                var devices = await SearchAsync(targets, timeoutMs, onlyFrom: null, cancellationToken);
+                var devices = await SearchAsync(targets, timeoutMs, onlyFrom: null, cancellationToken, expectedHostIds);
                 return devices.ToList();
             }
             catch (OperationCanceledException)
@@ -146,9 +158,13 @@ namespace RemotePlay.Services.Device
             IReadOnlyCollection<IPAddress> targets,
             int timeoutMs,
             IPAddress? onlyFrom,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            IReadOnlyCollection<string>? expectedHostIds = null)
         {
             var found = new Dictionary<string, ConsoleInfo>(StringComparer.OrdinalIgnoreCase);
+            var pending = expectedHostIds is { Count: > 0 }
+                ? new HashSet<string>(expectedHostIds, StringComparer.OrdinalIgnoreCase)
+                : null;
             if (targets.Count == 0)
             {
                 return found.Values;
@@ -217,6 +233,10 @@ namespace RemotePlay.Services.Device
 
                 found[deviceInfo.Uuid] = deviceInfo;
                 if (onlyFrom != null)
+                {
+                    break;
+                }
+                if (pending != null && pending.Remove(deviceInfo.Uuid) && pending.Count == 0)
                 {
                     break;
                 }

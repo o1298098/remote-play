@@ -132,7 +132,9 @@ namespace RemotePlay.Controllers
         /// <param name="hostId">console host_id</param>
         /// <returns>status</returns>
         [HttpPost("wakeup")]
-        public async Task<ActionResult> WakeUpConsole(string hostId)
+        public async Task<ActionResult> WakeUpConsole(
+            string hostId,
+            [FromServices] RemotePlay.Services.Device.DeviceStatusRefreshSignal refreshSignal)
         {
             var _device = await _rpContext.PSDevices
                 .AsNoTracking()
@@ -171,6 +173,10 @@ namespace RemotePlay.Controllers
                 _device.RegistKey,
                 _device.HostType
                 );
+            if (_result)
+            {
+                refreshSignal.RequestRefresh();
+            }
             return Ok(new ApiSuccessResponse<bool>
             {
                 Success = true,
