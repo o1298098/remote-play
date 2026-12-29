@@ -595,7 +595,7 @@ export function BindDeviceDialog({
 
   return (
     <Dialog open={open} onOpenChange={handleClose}>
-      <DialogContent className="sm:max-w-[550px] overflow-hidden p-0">
+      <DialogContent className="sm:max-w-[550px] overflow-hidden p-0 thin-scrollbars">
         {/* 头部 */}
         <div className="relative bg-white dark:bg-gray-950 border-b border-gray-200 dark:border-gray-800 p-6">
           <DialogHeader className="relative z-10">

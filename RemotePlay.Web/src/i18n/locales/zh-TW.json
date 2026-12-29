@@ -165,7 +165,8 @@
       "status": {
         "online": "線上",
         "offline": "離線",
-        "standby": "待機"
+        "standby": "待機",
+        "remote": "PSN 遠端"
       },
       "available": "可用：待機開啟",
       "readyToPlay": "可以开玩",
@@ -621,6 +622,41 @@
         "manualIpPlaceholder": "例如: 192.168.1.100",
         "manualIpHint": "如果知道裝置的IP位址，可以直接輸入進行連線",
         "unknownType": "未知類型"
+      },
+      "remote": {
+        "tabLocal": "區域網路",
+        "tabRemote": "PSN 遠端",
+        "loginTitle": "登入 PSN 以使用遠端連線",
+        "loginHint": "遠端連線會透過 PSN 帳戶尋找您的主機，無需與主機處於同一網路。",
+        "loginButton": "登入 PSN",
+        "pasteTitle": "在新開啟的分頁完成登入後，複製網址列中的完整 URL（包含 code= 參數），再切回本頁即可自動辨識；也可以手動貼到下方",
+        "loading": "正在取得主機清單...",
+        "account": "目前帳戶：{{name}}",
+        "refresh": "重新整理",
+        "switchAccount": "切換帳戶",
+        "noDevices": "找不到主機",
+        "noDevicesHint": "請確認主機已登入此 PSN 帳戶，並在設定中開啟遠端遊玩",
+        "remotePlayEnabled": "已開啟遠端遊玩",
+        "remotePlayDisabled": "未開啟遠端遊玩",
+        "selectedHint": "遠端連線無需 PIN 碼，也無需另外註冊：每次連線時都會使用您的 PSN 帳戶自動向主機註冊。遠端串流功能仍在開發中，綁定後暫時只會顯示在裝置清單中。",
+        "bind": {
+          "button": "綁定此主機",
+          "success": "綁定成功",
+          "successHint": "主機已新增至裝置清單（PSN 遠端連線）",
+          "failed": "綁定失敗"
+        },
+        "probe": {
+          "button": "測試連線",
+          "running": "測試中…（最長約 2 分鐘）",
+          "wakeWarning": "此操作會發起真實的 PSN 工作階段，可能會喚醒處於待機狀態的主機。",
+          "success": "連線測試通過",
+          "failed": "連線測試失敗"
+        },
+        "errors": {
+          "loadFailed": "取得 PSN 主機清單失敗",
+          "notAuthorized": "未取得遠端連線授權",
+          "notAuthorizedHint": "登入成功，但缺少遠端連線所需的權限，請重新登入一次"
+        }
       },
       "bind": {
         "deviceName": "裝置名稱",
