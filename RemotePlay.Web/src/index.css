@@ -132,3 +132,50 @@
   }
 }
 
+
+/* 细滚动条：作用于自身及内部的滚动区域，并跟随明暗主题 */
+.thin-scrollbars {
+  --scrollbar-thumb: rgb(100 116 139 / 0.4);
+  --scrollbar-thumb-hover: rgb(100 116 139 / 0.65);
+}
+
+.dark .thin-scrollbars {
+  --scrollbar-thumb: rgb(148 163 184 / 0.3);
+  --scrollbar-thumb-hover: rgb(148 163 184 / 0.5);
+}
+
+.thin-scrollbars::-webkit-scrollbar,
+.thin-scrollbars *::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+
+.thin-scrollbars::-webkit-scrollbar-track,
+.thin-scrollbars *::-webkit-scrollbar-track,
+.thin-scrollbars::-webkit-scrollbar-corner,
+.thin-scrollbars *::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+.thin-scrollbars::-webkit-scrollbar-thumb,
+.thin-scrollbars *::-webkit-scrollbar-thumb {
+  min-height: 32px;
+  border: 2px solid transparent;
+  border-radius: 9999px;
+  background-color: var(--scrollbar-thumb);
+  background-clip: padding-box;
+}
+
+.thin-scrollbars::-webkit-scrollbar-thumb:hover,
+.thin-scrollbars *::-webkit-scrollbar-thumb:hover {
+  background-color: var(--scrollbar-thumb-hover);
+}
+
+/* Chromium 设置标准滚动条属性后会忽略 ::-webkit-scrollbar，这里只给其他浏览器使用 */
+@supports not selector(::-webkit-scrollbar) {
+  .thin-scrollbars,
+  .thin-scrollbars * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--scrollbar-thumb) transparent;
+  }
+}

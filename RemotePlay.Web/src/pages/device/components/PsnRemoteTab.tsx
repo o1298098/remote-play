@@ -442,12 +442,12 @@ export function PsnRemoteTab({ active, onBound, onBindStateChange, bindActionRef
       {/* 主机列表 */}
       {status === 'ready' && (
         <div className="space-y-3">
-          <div className="flex items-center justify-between">
+          <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
             <Label className="text-sm font-medium flex items-center gap-2">
-              <div className="h-2 w-2 rounded-full bg-green-500"></div>
+              <div className="h-2 w-2 shrink-0 rounded-full bg-green-500"></div>
               {t('devices.bindDevice.remote.account', { name: username })}
             </Label>
-            <div className="flex items-center gap-1">
+            <div className="flex flex-wrap items-center gap-1">
               <Button variant="ghost" size="sm" onClick={() => loadDevices(username)} className="text-xs">
                 <RefreshCw className="mr-1.5 h-3.5 w-3.5" />
                 {t('devices.bindDevice.remote.refresh')}
